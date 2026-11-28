@@ -42,7 +42,22 @@ def phrase_to_sherpa_zh_tokens(phrase: str) -> str:
     return " ".join(tokens)
 
 
-def build_keywords_file_content(entries: List[WakeWordEntry]) -> str:
+def _load_valid_tokens(tokens_path: Optional[Path]) -> Optional[set]:
+    if not tokens_path or not tokens_path.exists():
+        return None
+    vocab = set()
+    for line in tokens_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = line.strip().split()
+        if parts:
+            vocab.add(parts[0])
+    return vocab
+
+
+def build_keywords_file_content(
+    entries: List[WakeWordEntry],
+    tokens_path: Optional[Path] = None,
+) -> str:
+    vocab = _load_valid_tokens(tokens_path)
     lines: List[str] = []
     for kw in entries:
         if not kw.enabled or not kw.phrase.strip():
@@ -50,8 +65,13 @@ def build_keywords_file_content(entries: List[WakeWordEntry]) -> str:
         token_str = kw.tokens.strip() if kw.tokens.strip() else phrase_to_sherpa_zh_tokens(kw.phrase)
         if not token_str:
             continue
+        toks = token_str.split()
+        if vocab is not None and any(t not in vocab for t in toks):
+            logger.warning("Skipping wake word '%s' because some tokens are not in model tokens.txt: %s", kw.phrase, toks)
+            continue
+        safe_label = kw.phrase.strip().replace(" ", "_")
         line = (
-            f"{token_str} :{kw.boosting_score:.2f} #{kw.trigger_threshold:.2f} @{kw.phrase.strip()}"
+            f"{' '.join(toks)} :{kw.boosting_score:.2f} #{kw.trigger_threshold:.2f} @{safe_label}"
         )
         lines.append(line)
     return "\n".join(lines) + ("\n" if lines else "")
@@ -101,7 +121,7 @@ class WakeWordEngine:
             self._status_message = "未安装 sherpa-onnx 库"
             return False
 
-        kw_content = build_keywords_file_content(self._active_keywords)
+        kw_content = build_keywords_file_content(self._active_keywords, tokens_path=model_dir / "tokens.txt")
         if not kw_content.strip():
             self._status_message = "未配置启用的唤醒词"
             return False

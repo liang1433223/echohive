@@ -47,7 +47,7 @@ class WakeConfig(BaseModel):
         default_factory=lambda: [
             WakeWordEntry(id="kw-1", phrase="小灵小灵", boosting_score=1.8, trigger_threshold=0.25),
             WakeWordEntry(id="kw-2", phrase="你好灵犀", boosting_score=1.6, trigger_threshold=0.25),
-            WakeWordEntry(id="kw-3", phrase="hey echo", boosting_score=1.5, trigger_threshold=0.25),
+            WakeWordEntry(id="kw-3", phrase="灵犀助手", boosting_score=1.5, trigger_threshold=0.25),
         ]
     )
 
