@@ -22,8 +22,20 @@ Windows 纯离线语音唤醒与分层多智能体协作桌面应用（Electron 
 
 ## 快速启动
 
+### 方式一：直接下载 Windows 成品安装包（推荐）
+
+前往 [GitHub Releases](https://github.com/liang1433223/echohive/releases) 下载（已内置独立 Python 语音与多智能体后端，无需手动安装 Python 或 Node.js）：
+- `EchoHive Setup x.x.x.exe`（Windows 安装版，支持桌面与开始菜单快捷方式）
+- `EchoHive-x.x.x-Windows-Portable.exe`（Windows 绿色便携版，双击即用）
+
+### 方式二：源码运行或本地自行打包 EXE
+
 ```powershell
+# 一键源码启动
 .\start.ps1
+
+# 一键本地打包 Windows EXE（输出至 desktop\release\）
+.\build-exe.ps1
 ```
 
 或在开发模式分别运行：

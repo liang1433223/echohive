@@ -1,9 +1,13 @@
 backend/.venv/
 backend/data/
+backend/build/
+backend/dist/
+backend/*.spec
 backend/__pycache__/
 backend/**/__pycache__/
 backend/.pytest_cache/
 desktop/node_modules/
 desktop/dist/
 desktop/dist-electron/
+desktop/release/
 *.log

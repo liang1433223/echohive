@@ -61,25 +61,39 @@ function checkBackendHealth(): Promise<boolean> {
 async function ensureBackendRunning(): Promise<void> {
   if (await checkBackendHealth()) return
 
-  const root = getAppRoot()
-  const backendDir = path.join(root, 'backend')
-  const venvPy = path.join(backendDir, '.venv', 'Scripts', 'python.exe')
-  const pythonExe = fs.existsSync(venvPy) ? venvPy : 'python'
+  const dataDir = path.join(app.getPath('userData'), 'data')
+  const env = { ...process.env, ECHOHIVE_DATA_DIR: dataDir }
 
-  backendProc = spawn(
-    pythonExe,
-    ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(BACKEND_PORT)],
-    {
-      cwd: backendDir,
+  if (app.isPackaged) {
+    const backendExe = path.join(process.resourcesPath, 'backend', 'echohive-backend.exe')
+    backendProc = spawn(backendExe, ['--host', '127.0.0.1', '--port', String(BACKEND_PORT)], {
+      cwd: path.dirname(backendExe),
       stdio: 'pipe',
       windowsHide: true,
-    }
-  )
+      env,
+    })
+  } else {
+    const root = getAppRoot()
+    const backendDir = path.join(root, 'backend')
+    const venvPy = path.join(backendDir, '.venv', 'Scripts', 'python.exe')
+    const pythonExe = fs.existsSync(venvPy) ? venvPy : 'python'
+
+    backendProc = spawn(
+      pythonExe,
+      ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(BACKEND_PORT)],
+      {
+        cwd: backendDir,
+        stdio: 'pipe',
+        windowsHide: true,
+        env,
+      }
+    )
+  }
 
   backendProc.stdout?.on('data', (d) => process.stdout.write(`[backend] ${d}`))
   backendProc.stderr?.on('data', (d) => process.stderr.write(`[backend] ${d}`))
 
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 40; i++) {
     if (await checkBackendHealth()) break
     await new Promise((r) => setTimeout(r, 300))
   }
