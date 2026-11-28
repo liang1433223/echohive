@@ -95,3 +95,28 @@ def test_fastapi_endpoints():
     models = client.get("/api/models")
     assert models.status_code == 200
     assert len(models.json()) == 3
+
+
+def test_offline_model_import_from_folder_and_zip(tmp_path: Path):
+    import zipfile
+    from app.models_manager import ModelManager
+
+    mgr = ModelManager(models_dir=tmp_path / "models")
+    # Prepare fake tts-aishell3 folder
+    src_dir = tmp_path / "incoming" / "vits-icefall-zh-aishell3"
+    src_dir.mkdir(parents=True)
+    for fname in ("model.onnx", "tokens.txt", "lexicon.txt"):
+        (src_dir / fname).write_text("dummy", encoding="utf-8")
+
+    st = mgr.import_from_path("tts-aishell3", src_dir)
+    assert st.installed is True
+    assert mgr.get_model_dir("tts-aishell3") is not None
+
+    # Test importing from zip archive
+    zip_path = tmp_path / "asr.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("nested/model.int8.onnx", "dummy")
+        zf.writestr("nested/tokens.txt", "dummy")
+
+    st2 = mgr.import_from_path("asr-sensevoice", zip_path)
+    assert st2.installed is True

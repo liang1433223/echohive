@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 import shutil
 import tarfile
+import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 import httpx
 
-from .config import MODELS_DIR
+from .config import APP_ROOT, MODELS_DIR
 from .models import ModelArtifactStatus
 
 
@@ -68,6 +70,9 @@ class ModelManager:
     def __init__(self, models_dir: Path = MODELS_DIR):
         self.models_dir = models_dir
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        self._fallback_dirs: List[Path] = [
+            APP_ROOT / "data" / "models",
+        ]
         self._downloading: Dict[str, float] = {}
         self._errors: Dict[str, str] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
@@ -76,9 +81,10 @@ class ModelManager:
         spec = MODEL_CATALOG.get(model_id)
         if not spec:
             return None
-        path = self.models_dir / spec.dir_name
-        if self._is_installed(spec, path):
-            return path
+        for root in [self.models_dir, *self._fallback_dirs]:
+            path = root / spec.dir_name
+            if self._is_installed(spec, path):
+                return path
         return None
 
     def _is_installed(self, spec: ModelSpec, path: Path) -> bool:
@@ -87,25 +93,23 @@ class ModelManager:
         return all((path / f).exists() for f in spec.required_files)
 
     def list_status(self) -> List[ModelArtifactStatus]:
-        items: List[ModelArtifactStatus] = []
-        for spec in MODEL_CATALOG.values():
-            target = self.models_dir / spec.dir_name
-            installed = self._is_installed(spec, target)
-            items.append(
-                ModelArtifactStatus(
-                    id=spec.id,
-                    name=spec.name,
-                    category=spec.category,
-                    installed=installed,
-                    downloading=spec.id in self._downloading,
-                    progress=self._downloading.get(spec.id, 1.0 if installed else 0.0),
-                    size_mb=spec.size_mb,
-                    description=spec.description,
-                    local_path=str(target) if installed else "",
-                    error=self._errors.get(spec.id, ""),
-                )
-            )
-        return items
+        return [self._status_for(spec) for spec in MODEL_CATALOG.values()]
+
+    def _status_for(self, spec: ModelSpec) -> ModelArtifactStatus:
+        found_dir = self.get_model_dir(spec.id)
+        installed = found_dir is not None
+        return ModelArtifactStatus(
+            id=spec.id,
+            name=spec.name,
+            category=spec.category,
+            installed=installed,
+            downloading=spec.id in self._downloading,
+            progress=self._downloading.get(spec.id, 1.0 if installed else 0.0),
+            size_mb=spec.size_mb,
+            description=spec.description,
+            local_path=str(found_dir) if found_dir else "",
+            error=self._errors.get(spec.id, ""),
+        )
 
     async def start_download(
         self,
@@ -125,22 +129,6 @@ class ModelManager:
         task = asyncio.create_task(self._download_worker(spec, on_progress, on_complete))
         self._tasks[model_id] = task
         return self._status_for(spec)
-
-    def _status_for(self, spec: ModelSpec) -> ModelArtifactStatus:
-        target = self.models_dir / spec.dir_name
-        installed = self._is_installed(spec, target)
-        return ModelArtifactStatus(
-            id=spec.id,
-            name=spec.name,
-            category=spec.category,
-            installed=installed,
-            downloading=spec.id in self._downloading,
-            progress=self._downloading.get(spec.id, 1.0 if installed else 0.0),
-            size_mb=spec.size_mb,
-            description=spec.description,
-            local_path=str(target) if installed else "",
-            error=self._errors.get(spec.id, ""),
-        )
 
     async def _download_worker(
         self,
@@ -171,7 +159,7 @@ class ModelManager:
             if on_progress:
                 on_progress(self._status_for(spec))
 
-            await asyncio.to_thread(self._extract_archive, archive_path, self.models_dir)
+            await asyncio.to_thread(self.import_from_path, spec.id, archive_path)
             if archive_path.exists():
                 archive_path.unlink(missing_ok=True)
             self._downloading.pop(spec.id, None)
@@ -187,17 +175,71 @@ class ModelManager:
             if on_progress:
                 on_progress(self._status_for(spec))
 
+    def import_from_path(self, model_id: str, source_path: Path) -> ModelArtifactStatus:
+        """Import a model from a local folder or archive (.tar.bz2 / .tar.gz / .tgz / .zip)."""
+        spec = MODEL_CATALOG.get(model_id)
+        if not spec:
+            raise ValueError(f"未知模型 ID: {model_id}")
+
+        src = Path(source_path).expanduser().resolve()
+        if not src.exists():
+            raise FileNotFoundError(f"找不到路径: {src}")
+
+        target = self.models_dir / spec.dir_name
+        self._errors.pop(model_id, None)
+
+        with tempfile.TemporaryDirectory(prefix="echohive_import_") as tmp:
+            tmp_dir = Path(tmp)
+            if src.is_dir():
+                candidate = self._locate_model_root(spec, src)
+                if not candidate:
+                    missing = [f for f in spec.required_files if not (src / f).exists()]
+                    raise ValueError(f"目录缺少必要模型文件: {', '.join(missing)}")
+                if candidate.resolve() != target.resolve():
+                    if target.exists():
+                        shutil.rmtree(target, ignore_errors=True)
+                    shutil.copytree(candidate, target)
+            else:
+                self._extract_any_archive(src, tmp_dir)
+                candidate = self._locate_model_root(spec, tmp_dir)
+                if not candidate:
+                    raise ValueError(
+                        f"压缩包中未找到完整的 {spec.id} 模型文件（需要: {', '.join(spec.required_files)}）"
+                    )
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                shutil.copytree(candidate, target)
+
+        return self._status_for(spec)
+
+    def _locate_model_root(self, spec: ModelSpec, search_root: Path) -> Optional[Path]:
+        if self._is_installed(spec, search_root):
+            return search_root
+        for sub in search_root.rglob("*"):
+            if sub.is_dir() and self._is_installed(spec, sub):
+                return sub
+        return None
+
     @staticmethod
-    def _extract_archive(archive_path: Path, dest_dir: Path) -> None:
-        with tarfile.open(archive_path, "r:bz2") as tar:
-            tar.extractall(path=dest_dir)
+    def _extract_any_archive(archive_path: Path, dest_dir: Path) -> None:
+        name = archive_path.name.lower()
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(path=dest_dir)
+        elif name.endswith((".tar.bz2", ".tbz2", ".tar.gz", ".tgz", ".tar.xz", ".tar")):
+            with tarfile.open(archive_path, "r:*") as tar:
+                tar.extractall(path=dest_dir)
+        else:
+            raise ValueError("仅支持 .tar.bz2 / .tar.gz / .tgz / .zip 压缩包或已解压的模型文件夹")
 
     def delete_model(self, model_id: str) -> bool:
         spec = MODEL_CATALOG.get(model_id)
         if not spec:
             return False
-        target = self.models_dir / spec.dir_name
-        if target.exists():
-            shutil.rmtree(target, ignore_errors=True)
-            return True
-        return False
+        removed = False
+        for root in [self.models_dir, *self._fallback_dirs]:
+            target = root / spec.dir_name
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+                removed = True
+        return removed

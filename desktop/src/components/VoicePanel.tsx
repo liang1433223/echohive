@@ -1,5 +1,5 @@
-import React, { useState } from 'react'
-import { Check, Download, Mic, Plus, Trash2, Volume2 } from 'lucide-react'
+import React, { useRef, useState } from 'react'
+import { Check, Download, FolderInput, Mic, Plus, Trash2, Upload, Volume2 } from 'lucide-react'
 import { AppConfig, ModelArtifactStatus, VoiceProfile, VoiceStatusSnapshot } from '../types'
 
 interface Props {
@@ -10,6 +10,9 @@ interface Props {
   onSaveConfig: (next: AppConfig) => Promise<unknown>
   onSpeak: (text: string, voiceId?: string, speed?: number) => Promise<unknown>
   onDownloadModel: (modelId: string) => Promise<unknown>
+  onImportModelPath: (modelId: string, path: string) => Promise<unknown>
+  onImportModelFile: (modelId: string, file: File) => Promise<unknown>
+  onDeleteModel: (modelId: string) => Promise<unknown>
 }
 
 export const VoicePanel: React.FC<Props> = ({
@@ -20,10 +23,47 @@ export const VoicePanel: React.FC<Props> = ({
   onSaveConfig,
   onSpeak,
   onDownloadModel,
+  onImportModelPath,
+  onImportModelFile,
+  onDeleteModel,
 }) => {
   const [newPhrase, setNewPhrase] = useState('')
   const [previewText, setPreviewText] = useState('你好，我是你的桌面语音主智能体灵犀，后台任务正在稳步推进中。')
   const [saving, setSaving] = useState(false)
+  const [importPaths, setImportPaths] = useState<Record<string, string>>({})
+  const [importingId, setImportingId] = useState<string | null>(null)
+  const [importFeedback, setImportFeedback] = useState<Record<string, string>>({})
+  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({})
+
+  const handleImportFile = async (modelId: string, file?: File) => {
+    if (!file) return
+    setImportingId(modelId)
+    setImportFeedback((prev) => ({ ...prev, [modelId]: '正在解压并校验模型文件...' }))
+    try {
+      await onImportModelFile(modelId, file)
+      setImportFeedback((prev) => ({ ...prev, [modelId]: '导入成功并已自动重载语音引擎！' }))
+    } catch (err) {
+      setImportFeedback((prev) => ({ ...prev, [modelId]: `导入失败: ${String(err)}` }))
+    } finally {
+      setImportingId(null)
+    }
+  }
+
+  const handleImportPath = async (modelId: string) => {
+    const p = (importPaths[modelId] || '').trim()
+    if (!p) return
+    setImportingId(modelId)
+    setImportFeedback((prev) => ({ ...prev, [modelId]: '正在从本地路径导入模型...' }))
+    try {
+      await onImportModelPath(modelId, p)
+      setImportPaths((prev) => ({ ...prev, [modelId]: '' }))
+      setImportFeedback((prev) => ({ ...prev, [modelId]: '导入成功并已自动重载语音引擎！' }))
+    } catch (err) {
+      setImportFeedback((prev) => ({ ...prev, [modelId]: `导入失败: ${String(err)}` }))
+    } finally {
+      setImportingId(null)
+    }
+  }
 
   const addKeyword = async () => {
     const phrase = newPhrase.trim()
@@ -270,50 +310,117 @@ export const VoicePanel: React.FC<Props> = ({
       <section className="rounded-2xl bg-surface-900/70 border border-slate-800 p-5 space-y-3">
         <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
           <Download className="w-4 h-4 text-emerald-400" />
-          离线本地语音模型管理 (Sherpa-ONNX)
+          离线本地语音模型管理与导入 (Sherpa-ONNX)
         </h3>
         <p className="text-xs text-slate-400">
-          下载完成后完全本地离线运行，无需联网或任何语音 API 费用。
+          支持在线一键下载，或直接导入本地已下载的模型压缩包（.tar.bz2 / .tar.gz / .zip）或已解压文件夹，完全离线运行。
         </p>
 
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           {models.map((m) => (
             <div
               key={m.id}
-              className="p-3.5 rounded-xl bg-surface-950/70 border border-slate-800 flex items-center justify-between gap-4"
+              className="p-4 rounded-xl bg-surface-950/70 border border-slate-800 space-y-2.5"
             >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-slate-100">{m.name}</span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                    ~{m.size_mb} MB
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 mt-0.5">{m.description}</p>
-                {m.downloading && (
-                  <div className="mt-2 h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                    <div
-                      className="h-full bg-emerald-400 transition-all"
-                      style={{ width: `${Math.round(m.progress * 100)}%` }}
-                    />
+              <div className="flex items-center justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-100">{m.name}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                      ~{m.size_mb} MB
+                    </span>
                   </div>
-                )}
-                {m.error && <p className="text-[11px] text-rose-400 mt-1">下载失败: {m.error}</p>}
+                  <p className="text-[11px] text-slate-400 mt-0.5">{m.description}</p>
+                  {m.local_path && (
+                    <p className="text-[10px] font-mono text-slate-500 mt-0.5 truncate" title={m.local_path}>
+                      本地路径: {m.local_path}
+                    </p>
+                  )}
+                  {m.downloading && (
+                    <div className="mt-2 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-400 transition-all"
+                        style={{ width: `${Math.round(m.progress * 100)}%` }}
+                      />
+                    </div>
+                  )}
+                  {m.error && <p className="text-[11px] text-rose-400 mt-1">下载失败: {m.error}</p>}
+                  {importFeedback[m.id] && (
+                    <p className="text-[11px] text-sky-300 mt-1">{importFeedback[m.id]}</p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    ref={(el) => {
+                      fileInputRefs.current[m.id] = el
+                    }}
+                    type="file"
+                    accept=".bz2,.gz,.tgz,.zip,.tar"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0]
+                      e.target.value = ''
+                      handleImportFile(m.id, f)
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRefs.current[m.id]?.click()}
+                    disabled={importingId === m.id || m.downloading}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs flex items-center gap-1"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    导入压缩包
+                  </button>
+
+                  {m.installed ? (
+                    <>
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-xs">
+                        已就绪
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteModel(m.id)}
+                        title="删除该模型"
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-slate-800"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      onClick={() => onDownloadModel(m.id)}
+                      disabled={m.downloading || importingId === m.id}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium"
+                    >
+                      {m.downloading ? `${Math.round(m.progress * 100)}%` : '在线下载'}
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {m.installed ? (
-                <span className="px-3 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-xs shrink-0">
-                  已就绪
-                </span>
-              ) : (
+              {/* Local path import bar */}
+              <div className="flex items-center gap-2 pt-1">
+                <input
+                  value={importPaths[m.id] || ''}
+                  onChange={(e) =>
+                    setImportPaths((prev) => ({ ...prev, [m.id]: e.target.value }))
+                  }
+                  onKeyDown={(e) => e.key === 'Enter' && handleImportPath(m.id)}
+                  placeholder="或粘贴本地模型文件夹 / 压缩包绝对路径，例如 D:\models\vits-icefall-zh-aishell3"
+                  className="flex-1 bg-surface-900 border border-slate-800 rounded-lg px-3 py-1.5 text-[11px] text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-sky-500"
+                />
                 <button
-                  onClick={() => onDownloadModel(m.id)}
-                  disabled={m.downloading}
-                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium shrink-0"
+                  type="button"
+                  onClick={() => handleImportPath(m.id)}
+                  disabled={importingId === m.id || !(importPaths[m.id] || '').trim()}
+                  className="px-2.5 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/35 disabled:opacity-40 text-sky-300 border border-sky-500/30 text-[11px] flex items-center gap-1 shrink-0"
                 >
-                  {m.downloading ? `${Math.round(m.progress * 100)}%` : '一键下载'}
+                  <FolderInput className="w-3.5 h-3.5" />
+                  {importingId === m.id ? '导入中...' : '路径导入'}
                 </button>
-              )}
+              </div>
             </div>
           ))}
         </div>

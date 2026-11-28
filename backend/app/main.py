@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Set
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from .agents.orchestrator import OrchestratorAgent
 from .agents.worker_manager import WorkerManager
@@ -348,6 +352,52 @@ async def voice_reload():
 @app.get("/api/models")
 async def list_models():
     return [m.model_dump() for m in model_manager.list_status()]
+
+
+@app.get("/api/models/info")
+async def models_info():
+    return {"models_dir": str(model_manager.models_dir)}
+
+
+class ImportModelPathRequest(BaseModel):
+    path: str
+
+
+@app.post("/api/models/{model_id}/import-path")
+async def import_model_path(model_id: str, req: ImportModelPathRequest):
+    if not req.path.strip():
+        raise HTTPException(status_code=400, detail="请提供本地压缩包或模型文件夹路径")
+    try:
+        st = await asyncio.to_thread(model_manager.import_from_path, model_id, Path(req.path.strip()))
+        snap = voice_pipeline.reload_engines()
+        await hub.broadcast("model_progress", st.model_dump())
+        await hub.broadcast("voice_reloaded", snap)
+        return st.model_dump()
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"导入失败: {exc}")
+
+
+@app.post("/api/models/{model_id}/import-file")
+async def import_model_file(model_id: str, file: UploadFile = File(...)):
+    suffix = "".join(Path(file.filename or "model.tar.bz2").suffixes) or ".tar.bz2"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="echohive_upload_"))
+    tmp_path = tmp_dir / f"upload{suffix}"
+    try:
+        with tmp_path.open("wb") as f:
+            shutil.copyfileobj(file.file, f)
+        st = await asyncio.to_thread(model_manager.import_from_path, model_id, tmp_path)
+        snap = voice_pipeline.reload_engines()
+        await hub.broadcast("model_progress", st.model_dump())
+        await hub.broadcast("voice_reloaded", snap)
+        return st.model_dump()
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"导入失败: {exc}")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @app.post("/api/models/{model_id}/download")

@@ -164,6 +164,9 @@ export const App: React.FC = () => {
             onSaveConfig={backend.saveConfig}
             onSpeak={backend.speakText}
             onDownloadModel={backend.downloadModel}
+            onImportModelPath={backend.importModelPath}
+            onImportModelFile={backend.importModelFile}
+            onDeleteModel={backend.deleteModel}
           />
         )}
 

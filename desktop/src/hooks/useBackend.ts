@@ -244,6 +244,42 @@ export function useBackend() {
     (modelId: string) => apiFetch(`/api/models/${modelId}/download`, { method: 'POST' }),
     [apiFetch]
   )
+  const importModelPath = useCallback(
+    async (modelId: string, path: string) => {
+      const st = await apiFetch<ModelArtifactStatus>(`/api/models/${modelId}/import-path`, {
+        method: 'POST',
+        body: JSON.stringify({ path }),
+      })
+      setModels((prev) => prev.map((m) => (m.id === st.id ? st : m)))
+      return st
+    },
+    [apiFetch]
+  )
+  const importModelFile = useCallback(
+    async (modelId: string, file: File) => {
+      const form = new FormData()
+      form.append('file', file)
+      const resp = await fetch(`${apiBase}/api/models/${modelId}/import-file`, {
+        method: 'POST',
+        body: form,
+      })
+      if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(text || `HTTP ${resp.status}`)
+      }
+      const st = (await resp.json()) as ModelArtifactStatus
+      setModels((prev) => prev.map((m) => (m.id === st.id ? st : m)))
+      return st
+    },
+    [apiBase]
+  )
+  const deleteModel = useCallback(
+    async (modelId: string) => {
+      await apiFetch(`/api/models/${modelId}`, { method: 'DELETE' })
+      await refreshAll()
+    },
+    [apiFetch, refreshAll]
+  )
 
   const activeWorkerCount = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length
 
@@ -274,5 +310,8 @@ export function useBackend() {
     speakText,
     stopSpeaking,
     downloadModel,
+    importModelPath,
+    importModelFile,
+    deleteModel,
   }
 }
