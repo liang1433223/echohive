@@ -37,3 +37,7 @@ cd backend
 cd desktop
 npm run start
 ```
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
