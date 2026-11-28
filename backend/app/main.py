@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Set
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+
+from .agents.orchestrator import OrchestratorAgent
+from .agents.worker_manager import WorkerManager
+from .config import ConfigManager
+from .memory.store import MemoryStore
+from .models import (
+    AppConfig,
+    ChatRequest,
+    CreateMemoryRequest,
+    CreateTaskRequest,
+    ModelArtifactStatus,
+    SpeakRequest,
+    VoiceState,
+    WorkerStatus,
+    WorkerTask,
+    WsEvent,
+)
+from .models_manager import ModelManager
+from .voice.pipeline import VoicePipeline
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger("echohive")
+
+
+class ConnectionHub:
+    def __init__(self):
+        self._clients: Set[WebSocket] = set()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast(self, event_type: str, payload: Dict[str, Any]) -> None:
+        if not self._clients:
+            return
+        msg = WsEvent(type=event_type, payload=payload).model_dump_json()
+        stale: List[WebSocket] = []
+        for ws in list(self._clients):
+            try:
+                await ws.send_text(msg)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self._clients.discard(ws)
+
+
+config_manager = ConfigManager()
+model_manager = ModelManager()
+memory_store = MemoryStore()
+hub = ConnectionHub()
+
+
+async def _on_worker_finished(task: WorkerTask) -> None:
+    cfg = config_manager.get()
+    if cfg.memory.enabled and task.status == WorkerStatus.COMPLETED and task.result:
+        summary = f"后台任务「{task.title}」({task.adapter}) 已完成：{task.result[:240]}"
+        memory_store.add_memory(content=summary, category="task_summary", tags=[task.adapter], importance=3)
+
+    if task.status == WorkerStatus.COMPLETED:
+        notice = f"后台工作智能体（{task.adapter}）已完成任务「{task.title}」。你可以随时向我询问详细结果。"
+    elif task.status == WorkerStatus.FAILED:
+        notice = f"后台工作智能体（{task.adapter}）执行任务「{task.title}」时遇到错误：{task.error[:120]}"
+    else:
+        return
+
+    msg = memory_store.add_message("assistant", notice, source="worker_event", related_task_id=task.id)
+    await hub.broadcast("chat_message", msg.model_dump())
+
+    if cfg.orchestrator.auto_announce_worker_events and cfg.tts.auto_speak:
+        asyncio.create_task(voice_pipeline.speak_async(notice))
+
+
+worker_manager = WorkerManager(
+    config_manager=config_manager,
+    on_event=hub.broadcast,
+    on_task_finished=_on_worker_finished,
+)
+orchestrator = OrchestratorAgent(
+    config_manager=config_manager,
+    memory_store=memory_store,
+    worker_manager=worker_manager,
+)
+
+
+async def _on_voice_state(state: VoiceState, extra: Dict[str, Any]) -> None:
+    await hub.broadcast("voice_state", {"state": state.value, **extra})
+
+
+async def _on_audio_level(level: float) -> None:
+    await hub.broadcast("audio_level", {"level": round(level, 3)})
+
+
+async def _on_wake_detected(phrase: str) -> None:
+    await hub.broadcast("wake_detected", {"phrase": phrase})
+
+
+async def _on_voice_transcript(text: str) -> None:
+    user_msg, assistant_msg = await orchestrator.handle_user_message(text, source="voice")
+    await hub.broadcast("chat_message", user_msg.model_dump())
+    await hub.broadcast("chat_message", assistant_msg.model_dump())
+    cfg = config_manager.get()
+    if cfg.tts.auto_speak:
+        await voice_pipeline.speak_async(assistant_msg.content)
+    else:
+        voice_pipeline.reload_engines()
+
+
+voice_pipeline = VoicePipeline(
+    config_manager=config_manager,
+    model_manager=model_manager,
+    on_state_change=_on_voice_state,
+    on_audio_level=_on_audio_level,
+    on_transcript=_on_voice_transcript,
+    on_wake_detected=_on_wake_detected,
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    loop = asyncio.get_running_loop()
+    voice_pipeline.start(loop)
+    yield
+    voice_pipeline.stop()
+
+
+app = FastAPI(title="EchoHive 灵犀智唤 Core Service", version="1.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    await hub.connect(ws)
+    try:
+        # Push initial snapshot upon connect
+        await ws.send_text(
+            WsEvent(
+                type="init_snapshot",
+                payload={
+                    "voice": voice_pipeline.status_snapshot(),
+                    "active_workers": worker_manager.active_count(),
+                },
+            ).model_dump_json()
+        )
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        hub.disconnect(ws)
+    except Exception:
+        hub.disconnect(ws)
+
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "service": "echohive-backend"}
+
+
+@app.get("/api/status")
+async def status():
+    return {
+        "voice": voice_pipeline.status_snapshot(),
+        "active_workers": worker_manager.active_count(),
+        "total_workers": len(worker_manager.list_tasks()),
+        "memory_count": len(memory_store.list_memories(limit=500)),
+    }
+
+
+# --- Config ---
+@app.get("/api/config")
+async def get_config():
+    return config_manager.get()
+
+
+@app.put("/api/config")
+async def put_config(cfg: AppConfig):
+    saved = config_manager.update(cfg)
+    voice_pipeline.reload_engines()
+    await hub.broadcast("config_updated", saved.model_dump())
+    return saved
+
+
+@app.patch("/api/config")
+async def patch_config(partial: Dict[str, Any]):
+    saved = config_manager.patch(partial)
+    voice_pipeline.reload_engines()
+    await hub.broadcast("config_updated", saved.model_dump())
+    return saved
+
+
+# --- Chat (Top-level Orchestrator) ---
+@app.get("/api/chat/history")
+async def get_chat_history(limit: int = 80):
+    return [m.model_dump() for m in memory_store.list_messages(limit=limit)]
+
+
+@app.delete("/api/chat/history")
+async def clear_chat_history():
+    memory_store.clear_messages()
+    return {"ok": True}
+
+
+@app.post("/api/chat")
+async def post_chat(req: ChatRequest):
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="消息不能为空")
+    user_msg, assistant_msg = await orchestrator.handle_user_message(req.text, source=req.source)
+    await hub.broadcast("chat_message", user_msg.model_dump())
+    await hub.broadcast("chat_message", assistant_msg.model_dump())
+
+    cfg = config_manager.get()
+    should_speak = req.speak_reply if req.speak_reply is not None else (cfg.tts.auto_speak and req.source == "voice")
+    if should_speak:
+        asyncio.create_task(voice_pipeline.speak_async(assistant_msg.content))
+
+    return {"user": user_msg.model_dump(), "assistant": assistant_msg.model_dump()}
+
+
+# --- Workers (Bottom-layer Execution Agents) ---
+@app.get("/api/tasks")
+async def list_tasks():
+    return [t.model_dump() for t in worker_manager.list_tasks()]
+
+
+@app.post("/api/tasks")
+async def create_task(req: CreateTaskRequest):
+    try:
+        task = await worker_manager.dispatch_task(
+            title=req.title,
+            instruction=req.instruction,
+            adapter=req.adapter,
+            workspace=req.workspace,
+        )
+        return task.model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/tasks/{task_id}")
+async def get_task(task_id: str):
+    task = worker_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task.model_dump()
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str):
+    task = await worker_manager.cancel_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task.model_dump()
+
+
+# --- Memory ---
+@app.get("/api/memories")
+async def list_memories(q: str = "", limit: int = 100):
+    items = memory_store.recall(q, limit=limit) if q.strip() else memory_store.list_memories(limit=limit)
+    return [m.model_dump() for m in items]
+
+
+@app.post("/api/memories")
+async def create_memory(req: CreateMemoryRequest):
+    item = memory_store.add_memory(
+        content=req.content,
+        category=req.category,
+        tags=req.tags,
+        importance=req.importance,
+    )
+    return item.model_dump()
+
+
+@app.delete("/api/memories/{memory_id}")
+async def delete_memory(memory_id: str):
+    ok = memory_store.delete_memory(memory_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"ok": True}
+
+
+# --- Voice & Offline Models ---
+@app.get("/api/voice/status")
+async def voice_status():
+    return voice_pipeline.status_snapshot()
+
+
+@app.get("/api/voice/devices")
+async def voice_devices():
+    return voice_pipeline.list_input_devices()
+
+
+@app.get("/api/voice/voices")
+async def voice_list():
+    return [v.model_dump() for v in voice_pipeline.tts_engine.list_voices()]
+
+
+@app.post("/api/voice/speak")
+async def voice_speak(req: SpeakRequest):
+    asyncio.create_task(voice_pipeline.speak_async(req.text, req.voice_id, req.speed))
+    return {"ok": True}
+
+
+@app.post("/api/voice/stop")
+async def voice_stop():
+    voice_pipeline.tts_engine.stop()
+    return {"ok": True}
+
+
+@app.post("/api/voice/wake")
+async def voice_wake():
+    voice_pipeline.trigger_wake("手动/快捷键唤醒")
+    return {"ok": True}
+
+
+@app.post("/api/voice/ptt/start")
+async def voice_ptt_start():
+    voice_pipeline.start_push_to_talk()
+    return {"ok": True}
+
+
+@app.post("/api/voice/ptt/stop")
+async def voice_ptt_stop():
+    voice_pipeline.stop_push_to_talk()
+    return {"ok": True}
+
+
+@app.post("/api/voice/reload")
+async def voice_reload():
+    return voice_pipeline.reload_engines()
+
+
+@app.get("/api/models")
+async def list_models():
+    return [m.model_dump() for m in model_manager.list_status()]
+
+
+@app.post("/api/models/{model_id}/download")
+async def download_model(model_id: str):
+    loop = asyncio.get_running_loop()
+
+    def on_progress(st: ModelArtifactStatus):
+        asyncio.run_coroutine_threadsafe(hub.broadcast("model_progress", st.model_dump()), loop)
+
+    def on_complete(_mid: str):
+        snap = voice_pipeline.reload_engines()
+        asyncio.run_coroutine_threadsafe(hub.broadcast("voice_reloaded", snap), loop)
+
+    try:
+        st = await model_manager.start_download(model_id, on_progress=on_progress, on_complete=on_complete)
+        return st.model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.delete("/api/models/{model_id}")
+async def delete_model(model_id: str):
+    ok = model_manager.delete_model(model_id)
+    voice_pipeline.reload_engines()
+    return {"ok": ok}

@@ -1,0 +1,278 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  AppConfig,
+  ChatMessage,
+  MemoryItem,
+  ModelArtifactStatus,
+  VoiceProfile,
+  VoiceState,
+  VoiceStatusSnapshot,
+  WorkerTask,
+} from '../types'
+
+const DEFAULT_API_BASE = 'http://127.0.0.1:18765'
+
+export function useBackend() {
+  const [apiBase, setApiBase] = useState(DEFAULT_API_BASE)
+  const [connected, setConnected] = useState(false)
+  const [config, setConfig] = useState<AppConfig | null>(null)
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [tasks, setTasks] = useState<WorkerTask[]>([])
+  const [memories, setMemories] = useState<MemoryItem[]>([])
+  const [voices, setVoices] = useState<VoiceProfile[]>([])
+  const [models, setModels] = useState<ModelArtifactStatus[]>([])
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatusSnapshot>({
+    state: 'idle',
+    wake_ready: false,
+    wake_status: '连接后端服务中...',
+    asr_ready: false,
+    asr_status: '',
+    tts_sherpa_ready: false,
+    mic_running: false,
+    mic_error: '',
+  })
+  const [audioLevel, setAudioLevel] = useState(0)
+  const [lastWakePhrase, setLastWakePhrase] = useState('')
+  const [sendingChat, setSendingChat] = useState(false)
+
+  const wsRef = useRef<WebSocket | null>(null)
+
+  useEffect(() => {
+    window.echohive?.getBackendUrl?.().then((u) => {
+      if (u) setApiBase(u)
+    })
+  }, [])
+
+  const apiFetch = useCallback(
+    async <T,>(path: string, init?: RequestInit): Promise<T> => {
+      const resp = await fetch(`${apiBase}${path}`, {
+        headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+        ...init,
+      })
+      if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(text || `HTTP ${resp.status}`)
+      }
+      return resp.json()
+    },
+    [apiBase]
+  )
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [cfg, hist, tks, mems, vcs, mds, vst] = await Promise.all([
+        apiFetch<AppConfig>('/api/config'),
+        apiFetch<ChatMessage[]>('/api/chat/history'),
+        apiFetch<WorkerTask[]>('/api/tasks'),
+        apiFetch<MemoryItem[]>('/api/memories'),
+        apiFetch<VoiceProfile[]>('/api/voice/voices'),
+        apiFetch<ModelArtifactStatus[]>('/api/models'),
+        apiFetch<VoiceStatusSnapshot>('/api/voice/status'),
+      ])
+      setConfig(cfg)
+      setMessages(hist)
+      setTasks(tks)
+      setMemories(mems)
+      setVoices(vcs)
+      setModels(mds)
+      setVoiceStatus(vst)
+      setConnected(true)
+    } catch {
+      setConnected(false)
+    }
+  }, [apiFetch])
+
+  useEffect(() => {
+    refreshAll()
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
+    let disposed = false
+
+    const connectWs = () => {
+      if (disposed) return
+      const wsUrl = apiBase.replace(/^http/, 'ws') + '/ws'
+      const ws = new WebSocket(wsUrl)
+      wsRef.current = ws
+
+      ws.onopen = () => {
+        setConnected(true)
+        refreshAll()
+      }
+
+      ws.onmessage = (ev) => {
+        try {
+          const evt = JSON.parse(ev.data) as { type: string; payload: Record<string, unknown> }
+          const p = evt.payload
+
+          if (evt.type === 'init_snapshot' && p.voice) {
+            setVoiceStatus(p.voice as VoiceStatusSnapshot)
+          } else if (evt.type === 'voice_state') {
+            setVoiceStatus((prev) => ({ ...prev, state: p.state as VoiceState }))
+          } else if (evt.type === 'voice_reloaded') {
+            setVoiceStatus(p as unknown as VoiceStatusSnapshot)
+            apiFetch<VoiceProfile[]>('/api/voice/voices').then(setVoices).catch(() => {})
+          } else if (evt.type === 'audio_level') {
+            setAudioLevel(Number(p.level || 0))
+          } else if (evt.type === 'wake_detected') {
+            setLastWakePhrase(String(p.phrase || ''))
+          } else if (evt.type === 'chat_message') {
+            const msg = p as unknown as ChatMessage
+            setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
+          } else if (evt.type === 'worker_created' || evt.type === 'worker_updated') {
+            const task = p as unknown as WorkerTask
+            setTasks((prev) => {
+              const exists = prev.some((t) => t.id === task.id)
+              return exists ? prev.map((t) => (t.id === task.id ? task : t)) : [task, ...prev]
+            })
+          } else if (evt.type === 'worker_log') {
+            const tid = String(p.task_id)
+            const line = String(p.line)
+            setTasks((prev) =>
+              prev.map((t) => (t.id === tid ? { ...t, logs: [...t.logs.slice(-300), line] } : t))
+            )
+          } else if (evt.type === 'model_progress') {
+            const st = p as unknown as ModelArtifactStatus
+            setModels((prev) => prev.map((m) => (m.id === st.id ? st : m)))
+          } else if (evt.type === 'config_updated') {
+            setConfig(p as unknown as AppConfig)
+          }
+        } catch {
+          // ignore malformed ws frame
+        }
+      }
+
+      ws.onclose = () => {
+        setConnected(false)
+        if (!disposed) {
+          retryTimer = setTimeout(connectWs, 2500)
+        }
+      }
+      ws.onerror = () => ws.close()
+    }
+
+    connectWs()
+    return () => {
+      disposed = true
+      if (retryTimer) clearTimeout(retryTimer)
+      wsRef.current?.close()
+    }
+  }, [apiBase, apiFetch, refreshAll])
+
+  const sendChat = useCallback(
+    async (text: string, speakReply?: boolean) => {
+      setSendingChat(true)
+      try {
+        await apiFetch('/api/chat', {
+          method: 'POST',
+          body: JSON.stringify({ text, source: 'text', speak_reply: speakReply }),
+        })
+      } finally {
+        setSendingChat(false)
+      }
+    },
+    [apiFetch]
+  )
+
+  const clearHistory = useCallback(async () => {
+    await apiFetch('/api/chat/history', { method: 'DELETE' })
+    setMessages([])
+  }, [apiFetch])
+
+  const saveConfig = useCallback(
+    async (next: AppConfig) => {
+      const saved = await apiFetch<AppConfig>('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      })
+      setConfig(saved)
+      const vst = await apiFetch<VoiceStatusSnapshot>('/api/voice/status')
+      setVoiceStatus(vst)
+      return saved
+    },
+    [apiFetch]
+  )
+
+  const createTask = useCallback(
+    async (title: string, instruction: string, adapter?: string, workspace?: string) => {
+      return apiFetch<WorkerTask>('/api/tasks', {
+        method: 'POST',
+        body: JSON.stringify({ title, instruction, adapter, workspace }),
+      })
+    },
+    [apiFetch]
+  )
+
+  const cancelTask = useCallback(
+    async (taskId: string) => {
+      return apiFetch<WorkerTask>(`/api/tasks/${taskId}/cancel`, { method: 'POST' })
+    },
+    [apiFetch]
+  )
+
+  const addMemory = useCallback(
+    async (content: string, category: string, tags: string[], importance: number) => {
+      const item = await apiFetch<MemoryItem>('/api/memories', {
+        method: 'POST',
+        body: JSON.stringify({ content, category, tags, importance }),
+      })
+      setMemories((prev) => [item, ...prev])
+      return item
+    },
+    [apiFetch]
+  )
+
+  const deleteMemory = useCallback(
+    async (id: string) => {
+      await apiFetch(`/api/memories/${id}`, { method: 'DELETE' })
+      setMemories((prev) => prev.filter((m) => m.id !== id))
+    },
+    [apiFetch]
+  )
+
+  const triggerWake = useCallback(() => apiFetch('/api/voice/wake', { method: 'POST' }), [apiFetch])
+  const startPtt = useCallback(() => apiFetch('/api/voice/ptt/start', { method: 'POST' }), [apiFetch])
+  const stopPtt = useCallback(() => apiFetch('/api/voice/ptt/stop', { method: 'POST' }), [apiFetch])
+  const speakText = useCallback(
+    (text: string, voiceId?: string, speed?: number) =>
+      apiFetch('/api/voice/speak', {
+        method: 'POST',
+        body: JSON.stringify({ text, voice_id: voiceId, speed }),
+      }),
+    [apiFetch]
+  )
+  const stopSpeaking = useCallback(() => apiFetch('/api/voice/stop', { method: 'POST' }), [apiFetch])
+  const downloadModel = useCallback(
+    (modelId: string) => apiFetch(`/api/models/${modelId}/download`, { method: 'POST' }),
+    [apiFetch]
+  )
+
+  const activeWorkerCount = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length
+
+  return {
+    connected,
+    config,
+    messages,
+    tasks,
+    memories,
+    voices,
+    models,
+    voiceStatus,
+    audioLevel,
+    lastWakePhrase,
+    sendingChat,
+    activeWorkerCount,
+    refreshAll,
+    sendChat,
+    clearHistory,
+    saveConfig,
+    createTask,
+    cancelTask,
+    addMemory,
+    deleteMemory,
+    triggerWake,
+    startPtt,
+    stopPtt,
+    speakText,
+    stopSpeaking,
+    downloadModel,
+  }
+}

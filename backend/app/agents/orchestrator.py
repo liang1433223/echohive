@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+
+from ..config import ConfigManager
+from ..memory.store import MemoryStore
+from ..models import ChatMessage
+from .worker_manager import WorkerManager
+
+logger = logging.getLogger(__name__)
+
+OPENAI_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "dispatch_worker_task",
+            "description": "将耗时、编码、文件操作、调研或系统任务委派给后台工作智能体（如 Claude Code、Codex、Gemini CLI、HTTP Agent），不阻塞当前对话。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "简短的任务标题"},
+                    "instruction": {"type": "string", "description": "发给工作智能体的详细明确指令"},
+                    "adapter": {
+                        "type": "string",
+                        "enum": ["claude_code", "codex_cli", "gemini_cli", "custom_cli", "http_agent"],
+                        "description": "可选，指定使用的工作智能体，默认使用系统配置",
+                    },
+                    "workspace": {"type": "string", "description": "可选，工作目录绝对路径"},
+                },
+                "required": ["title", "instruction"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_worker_tasks",
+            "description": "查看当前所有后台工作智能体任务的状态与进度。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_worker_task_detail",
+            "description": "查询指定后台工作任务的详细输出日志和最终结果。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "任务 ID，如 task-xxxx"}
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_worker_task",
+            "description": "仅在用户明确要求停止或取消某个后台任务时调用，用于终止该工作智能体。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "要取消的任务 ID"}
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory",
+            "description": "将用户的偏好、常用目录、关键事实或长期约定保存到长期记忆库中。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "要记住的内容"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["preference", "fact", "project", "note"],
+                        "description": "记忆分类",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "关键词标签",
+                    },
+                    "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+                },
+                "required": ["content"],
+            },
+        },
+    },
+]
+
+ANTHROPIC_TOOLS = [
+    {
+        "name": t["function"]["name"],
+        "description": t["function"]["description"],
+        "input_schema": t["function"]["parameters"],
+    }
+    for t in OPENAI_TOOLS
+]
+
+
+class OrchestratorAgent:
+    """Top-level conversational agent that coordinates background workers without interrupting them."""
+
+    def __init__(
+        self,
+        config_manager: ConfigManager,
+        memory_store: MemoryStore,
+        worker_manager: WorkerManager,
+    ):
+        self.config_manager = config_manager
+        self.memory_store = memory_store
+        self.worker_manager = worker_manager
+
+    async def handle_user_message(self, user_text: str, source: str = "text") -> Tuple[ChatMessage, ChatMessage]:
+        user_msg = self.memory_store.add_message("user", user_text, source=source)
+        cfg = self.config_manager.get()
+
+        # Build dynamic system prompt with live worker snapshot and recalled long-term memories
+        system_prompt = self._build_system_prompt(user_text)
+
+        # If no API key is configured for cloud providers (except ollama), run built-in local coordinator
+        provider = cfg.orchestrator.provider
+        if provider != "ollama" and not cfg.orchestrator.api_key.strip():
+            reply_text = await self._handle_local_fallback(user_text)
+        else:
+            try:
+                if provider == "anthropic":
+                    reply_text = await self._call_anthropic(system_prompt)
+                else:
+                    reply_text = await self._call_openai_compatible(system_prompt)
+            except Exception as exc:
+                logger.exception("Orchestrator LLM call failed")
+                reply_text = f"主对话模型请求失败（{exc}）。你可以在设置中检查 API 配置，或者直接使用本地指令如“让 claude code 帮我...”或“查看任务进度”。"
+
+        assistant_msg = self.memory_store.add_message("assistant", reply_text, source=source)
+        return user_msg, assistant_msg
+
+    def _build_system_prompt(self, current_query: str) -> str:
+        cfg = self.config_manager.get()
+        sections = [cfg.orchestrator.system_prompt.strip()]
+
+        worker_summary = self.worker_manager.get_status_summary(limit=8)
+        sections.append(f"## 当前后台工作智能体实时状态\n{worker_summary}")
+
+        if cfg.memory.enabled:
+            recalled = self.memory_store.recall(current_query, limit=cfg.memory.max_recall_items)
+            if recalled:
+                mem_lines = [f"- [{m.category}] {m.content}" for m in recalled]
+                sections.append("## 相关长期记忆\n" + "\n".join(mem_lines))
+
+        return "\n\n".join(sections)
+
+    async def _execute_tool(self, name: str, args: Dict[str, Any]) -> str:
+        try:
+            if name == "dispatch_worker_task":
+                task = await self.worker_manager.dispatch_task(
+                    title=args.get("title", "后台任务"),
+                    instruction=args.get("instruction", ""),
+                    adapter=args.get("adapter"),
+                    workspace=args.get("workspace"),
+                )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "task_id": task.id,
+                        "adapter": task.adapter,
+                        "status": task.status.value,
+                        "message": f"已委派给 {task.adapter} 在后台执行，不会阻塞当前对话。",
+                    },
+                    ensure_ascii=False,
+                )
+
+            if name == "list_worker_tasks":
+                tasks = [
+                    {
+                        "id": t.id,
+                        "title": t.title,
+                        "adapter": t.adapter,
+                        "status": t.status.value,
+                        "progress": t.progress_summary,
+                        "created_at": t.created_at,
+                    }
+                    for t in self.worker_manager.list_tasks()[:10]
+                ]
+                return json.dumps({"tasks": tasks}, ensure_ascii=False)
+
+            if name == "get_worker_task_detail":
+                task = self.worker_manager.get_task(args.get("task_id", ""))
+                if not task:
+                    return json.dumps({"ok": False, "error": "未找到该任务"}, ensure_ascii=False)
+                return json.dumps(
+                    {
+                        "id": task.id,
+                        "title": task.title,
+                        "adapter": task.adapter,
+                        "status": task.status.value,
+                        "progress": task.progress_summary,
+                        "result": task.result[-2000:],
+                        "error": task.error,
+                        "recent_logs": task.logs[-15:],
+                    },
+                    ensure_ascii=False,
+                )
+
+            if name == "cancel_worker_task":
+                task = await self.worker_manager.cancel_task(args.get("task_id", ""))
+                if not task:
+                    return json.dumps({"ok": False, "error": "未找到该任务"}, ensure_ascii=False)
+                return json.dumps({"ok": True, "task_id": task.id, "status": task.status.value}, ensure_ascii=False)
+
+            if name == "save_memory":
+                cfg = self.config_manager.get()
+                if not cfg.memory.enabled:
+                    return json.dumps({"ok": False, "error": "记忆模式当前已关闭"}, ensure_ascii=False)
+                mem = self.memory_store.add_memory(
+                    content=args.get("content", ""),
+                    category=args.get("category", "fact"),
+                    tags=args.get("tags", []),
+                    importance=args.get("importance", 3),
+                )
+                return json.dumps({"ok": True, "memory_id": mem.id}, ensure_ascii=False)
+
+            return json.dumps({"ok": False, "error": f"Unknown tool: {name}"}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    async def _call_openai_compatible(self, system_prompt: str) -> str:
+        cfg = self.config_manager.get().orchestrator
+        history = self.memory_store.list_messages(limit=cfg.max_history_turns)
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for m in history:
+            if m.role in ("user", "assistant"):
+                messages.append({"role": m.role, "content": m.content})
+
+        base = cfg.api_base.rstrip("/")
+        url = f"{base}/chat/completions" if not base.endswith("/chat/completions") else base
+        headers = {"Content-Type": "application/json"}
+        if cfg.api_key:
+            headers["Authorization"] = f"Bearer {cfg.api_key}"
+
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for _ in range(4):
+                payload: Dict[str, Any] = {
+                    "model": cfg.model,
+                    "messages": messages,
+                    "temperature": cfg.temperature,
+                    "tools": OPENAI_TOOLS,
+                    "tool_choice": "auto",
+                }
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                choice = data["choices"][0]["message"]
+                tool_calls = choice.get("tool_calls") or []
+                if not tool_calls:
+                    return (choice.get("content") or "").strip() or "好的，我收到了。"
+
+                messages.append(choice)
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    fn_name = fn.get("name", "")
+                    try:
+                        fn_args = json.loads(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        fn_args = {}
+                    result_str = await self._execute_tool(fn_name, fn_args)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", "call_1"),
+                            "content": result_str,
+                        }
+                    )
+        return "已完成调度处理。"
+
+    async def _call_anthropic(self, system_prompt: str) -> str:
+        cfg = self.config_manager.get().orchestrator
+        history = self.memory_store.list_messages(limit=cfg.max_history_turns)
+
+        messages: List[Dict[str, Any]] = []
+        for m in history:
+            if m.role in ("user", "assistant"):
+                messages.append({"role": m.role, "content": m.content})
+
+        base = (cfg.api_base or "https://api.anthropic.com").rstrip("/")
+        url = f"{base}/v1/messages" if not base.endswith("/messages") else base
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": cfg.api_key,
+            "anthropic-version": "2023-06-01",
+        }
+
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for _ in range(4):
+                payload = {
+                    "model": cfg.model or "claude-3-5-sonnet-latest",
+                    "max_tokens": 1024,
+                    "system": system_prompt,
+                    "messages": messages,
+                    "tools": ANTHROPIC_TOOLS,
+                }
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                blocks = data.get("content", [])
+                tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
+                if not tool_uses:
+                    texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+                    return "\n".join(t for t in texts if t).strip() or "好的，我明白了。"
+
+                messages.append({"role": "assistant", "content": blocks})
+                tool_results = []
+                for tu in tool_uses:
+                    res = await self._execute_tool(tu.get("name", ""), tu.get("input") or {})
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tu.get("id"),
+                            "content": res,
+                        }
+                    )
+                messages.append({"role": "user", "content": tool_results})
+        return "已完成后台任务协调。"
+
+    async def _handle_local_fallback(self, user_text: str) -> str:
+        """Built-in rule-based coordinator so task dispatch, status query, and memory work even before configuring an LLM API key."""
+        text = user_text.strip()
+        lower = text.lower()
+
+        # 1. Explicit memory save
+        mem_match = re.match(r"^(?:请)?记住[：:\s]*(.+)$", text)
+        if mem_match:
+            content = mem_match.group(1).strip()
+            self.memory_store.add_memory(content=content, category="fact", importance=4)
+            return f"好的，我已经把这条信息记入长期记忆：{content}"
+
+        # 2. Task status query
+        if any(k in text for k in ["进度", "任务状态", "做到哪", "在干嘛", "工作智能体", "后台任务"]):
+            return "这是当前后台工作智能体的最新状态：\n" + self.worker_manager.get_status_summary(limit=6)
+
+        # 3. Cancel task
+        cancel_match = re.search(r"(?:取消|停止|终止).*(task-[a-z0-9]+)", lower)
+        if cancel_match:
+            tid = cancel_match.group(1)
+            task = await self.worker_manager.cancel_task(tid)
+            if task:
+                return f"已按你的要求终止后台任务 {tid}（{task.title}）。"
+            return f"没有找到编号为 {tid} 的后台任务。"
+
+        # 4. Dispatch to specific or default worker
+        adapter = None
+        if "claude" in lower or "克劳德" in text:
+            adapter = "claude_code"
+        elif "codex" in lower:
+            adapter = "codex_cli"
+        elif "gemini" in lower:
+            adapter = "gemini_cli"
+
+        if adapter or any(k in text for k in ["帮我写", "帮我改", "帮我查", "派发任务", "执行任务", "运行命令"]):
+            task = await self.worker_manager.dispatch_task(
+                title=text[:28],
+                instruction=text,
+                adapter=adapter,
+            )
+            return (
+                f"好的，我已将任务「{task.title}」委派给后台工作智能体（{task.adapter}，编号 {task.id}）执行。"
+                "你可以继续和我聊天，不会打断它的工作；随时问我“进度怎么样”即可了解进展。"
+            )
+
+        return (
+            "你好！我是顶层对话主智能体「灵犀」。当前尚未配置主对话大模型的 API Key（或本地 Ollama），已启用本地调度模式。\n"
+            "你现在可以直接说：\n"
+            "• “让 Claude Code 帮我分析当前项目结构” —— 后台派发任务\n"
+            "• “查看任务进度” —— 查询工作智能体状态\n"
+            "• “记住 我平时用 Python 3.12 开发” —— 写入长期记忆\n"
+            "在左侧「设置」中填入 OpenAI / Anthropic / Ollama 配置后，即可解锁完整自然语言对话与智能规划。"
+        )

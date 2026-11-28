@@ -1,0 +1,188 @@
+import React, { useState } from 'react'
+import {
+  Brain,
+  Cpu,
+  MessageSquare,
+  Mic,
+  Radio,
+  Settings,
+  Sparkles,
+} from 'lucide-react'
+import { useBackend } from './hooks/useBackend'
+import { FloatingOrb } from './components/FloatingOrb'
+import { ChatPanel } from './components/ChatPanel'
+import { WorkersPanel } from './components/WorkersPanel'
+import { VoicePanel } from './components/VoicePanel'
+import { MemoryPanel } from './components/MemoryPanel'
+import { SettingsPanel } from './components/SettingsPanel'
+
+type Tab = 'chat' | 'workers' | 'voice' | 'memory' | 'settings'
+
+export const App: React.FC = () => {
+  const isOrbRoute = window.location.hash === '#orb'
+  const [tab, setTab] = useState<Tab>('chat')
+  const backend = useBackend()
+
+  if (isOrbRoute) {
+    return (
+      <FloatingOrb
+        state={backend.voiceStatus.state}
+        audioLevel={backend.audioLevel}
+        activeWorkers={backend.activeWorkerCount}
+        lastWakePhrase={backend.lastWakePhrase}
+        onWake={() => {
+          backend.triggerWake()
+        }}
+        onOpenMain={() => {
+          window.echohive?.openMain()
+        }}
+      />
+    )
+  }
+
+  const navItems: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
+    { id: 'chat', label: '主脑对话', icon: <MessageSquare className="w-4 h-4" /> },
+    {
+      id: 'workers',
+      label: '工作智能体',
+      icon: <Cpu className="w-4 h-4" />,
+      badge: backend.activeWorkerCount,
+    },
+    { id: 'voice', label: '唤醒与音色', icon: <Mic className="w-4 h-4" /> },
+    {
+      id: 'memory',
+      label: '记忆模式',
+      icon: <Brain className="w-4 h-4" />,
+      badge: backend.memories.length,
+    },
+    { id: 'settings', label: '系统设置', icon: <Settings className="w-4 h-4" /> },
+  ]
+
+  return (
+    <div className="h-screen w-screen flex bg-surface-950 text-slate-100 overflow-hidden">
+      {/* Left Sidebar */}
+      <aside className="w-56 bg-surface-900 border-r border-slate-800/80 flex flex-col justify-between p-3.5">
+        <div>
+          <div className="flex items-center gap-2.5 px-2 py-2 mb-4">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-violet-600 flex items-center justify-center shadow-lg">
+              <Sparkles className="w-5 h-5 text-white" />
+            </div>
+            <div>
+              <div className="text-sm font-bold tracking-wide text-slate-100">灵犀智唤</div>
+              <div className="text-[10px] text-slate-400">EchoHive Multi-Agent</div>
+            </div>
+          </div>
+
+          <nav className="space-y-1">
+            {navItems.map((item) => {
+              const active = tab === item.id
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setTab(item.id)}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                      : 'text-slate-400 hover:bg-surface-800 hover:text-slate-200 border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    {item.icon}
+                    {item.label}
+                  </span>
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-300 text-[10px]">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </nav>
+        </div>
+
+        {/* Bottom Status Card */}
+        <div className="space-y-2">
+          <button
+            onClick={() => window.echohive?.toggleOrb()}
+            className="w-full py-2 px-3 rounded-xl bg-surface-800 hover:bg-surface-700 border border-slate-700/70 text-xs text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <Radio className="w-3.5 h-3.5 text-sky-400" />
+            切换悬浮唤醒球
+          </button>
+
+          <div className="p-2.5 rounded-xl bg-surface-950/80 border border-slate-800 text-[11px] space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">本地服务</span>
+              <span className={backend.connected ? 'text-emerald-400' : 'text-rose-400'}>
+                {backend.connected ? '● 已连接' : '● 未连接'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">快捷键唤醒</span>
+              <span className="font-mono text-slate-300">Ctrl+Shift+Space</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 overflow-hidden">
+        {tab === 'chat' && (
+          <ChatPanel
+            messages={backend.messages}
+            voiceStatus={backend.voiceStatus}
+            audioLevel={backend.audioLevel}
+            sending={backend.sendingChat}
+            activeWorkers={backend.activeWorkerCount}
+            onSend={backend.sendChat}
+            onClear={backend.clearHistory}
+            onWake={backend.triggerWake}
+            onStartPtt={backend.startPtt}
+            onStopPtt={backend.stopPtt}
+            onSpeak={(t) => backend.speakText(t)}
+            onStopSpeak={backend.stopSpeaking}
+          />
+        )}
+
+        {tab === 'workers' && (
+          <WorkersPanel
+            tasks={backend.tasks}
+            defaultAdapter={backend.config?.workers.default_adapter || 'claude_code'}
+            defaultWorkspace={backend.config?.workers.default_workspace || ''}
+            onCreateTask={backend.createTask}
+            onCancelTask={backend.cancelTask}
+          />
+        )}
+
+        {tab === 'voice' && backend.config && (
+          <VoicePanel
+            config={backend.config}
+            voices={backend.voices}
+            models={backend.models}
+            voiceStatus={backend.voiceStatus}
+            onSaveConfig={backend.saveConfig}
+            onSpeak={backend.speakText}
+            onDownloadModel={backend.downloadModel}
+          />
+        )}
+
+        {tab === 'memory' && backend.config && (
+          <MemoryPanel
+            config={backend.config}
+            memories={backend.memories}
+            onSaveConfig={backend.saveConfig}
+            onAddMemory={backend.addMemory}
+            onDeleteMemory={backend.deleteMemory}
+          />
+        )}
+
+        {tab === 'settings' && backend.config && (
+          <SettingsPanel config={backend.config} onSaveConfig={backend.saveConfig} />
+        )}
+      </main>
+    </div>
+  )
+}
+
+export default App

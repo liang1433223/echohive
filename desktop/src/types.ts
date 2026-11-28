@@ -1,0 +1,154 @@
+export type VoiceState =
+  | 'idle'
+  | 'listening_wake'
+  | 'wake_detected'
+  | 'recording'
+  | 'transcribing'
+  | 'thinking'
+  | 'speaking'
+
+export type WorkerStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+
+export interface WakeWordEntry {
+  id: string
+  phrase: string
+  tokens: string
+  boosting_score: number
+  trigger_threshold: number
+  enabled: boolean
+}
+
+export interface AppConfig {
+  wake: {
+    enabled: boolean
+    engine: string
+    cooldown_sec: number
+    mic_device_index: number | null
+    hotkey: string
+    keywords: WakeWordEntry[]
+  }
+  asr: {
+    engine: string
+    language: string
+    vad_energy_threshold: number
+    silence_duration_sec: number
+    max_record_sec: number
+  }
+  tts: {
+    engine: string
+    voice_id: string
+    speed: number
+    volume: number
+    auto_speak: boolean
+  }
+  orchestrator: {
+    provider: string
+    api_base: string
+    api_key: string
+    model: string
+    temperature: number
+    max_history_turns: number
+    auto_announce_worker_events: boolean
+    system_prompt: string
+  }
+  workers: {
+    default_adapter: string
+    default_workspace: string
+    max_concurrent: number
+    adapters: Record<
+      string,
+      {
+        enabled: boolean
+        command: string
+        extra_args: string[]
+        endpoint: string
+        api_key: string
+        model: string
+      }
+    >
+  }
+  memory: {
+    enabled: boolean
+    auto_extract: boolean
+    max_recall_items: number
+  }
+}
+
+export interface ChatMessage {
+  id: string
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  timestamp: string
+  source: 'text' | 'voice' | 'worker_event'
+  related_task_id?: string | null
+}
+
+export interface WorkerTask {
+  id: string
+  title: string
+  instruction: string
+  adapter: string
+  workspace: string
+  status: WorkerStatus
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+  progress_summary: string
+  result: string
+  error: string
+  logs: string[]
+}
+
+export interface MemoryItem {
+  id: string
+  category: string
+  content: string
+  tags: string[]
+  importance: number
+  created_at: string
+  updated_at: string
+}
+
+export interface VoiceProfile {
+  id: string
+  name: string
+  engine: string
+  language: string
+  gender: string
+  speaker_id?: number | null
+  description: string
+}
+
+export interface ModelArtifactStatus {
+  id: string
+  name: string
+  category: 'kws' | 'asr' | 'tts'
+  installed: boolean
+  downloading: boolean
+  progress: number
+  size_mb: number
+  description: string
+  local_path: string
+  error: string
+}
+
+export interface VoiceStatusSnapshot {
+  state: VoiceState
+  wake_ready: boolean
+  wake_status: string
+  asr_ready: boolean
+  asr_status: string
+  tts_sherpa_ready: boolean
+  mic_running: boolean
+  mic_error: string
+}
+
+declare global {
+  interface Window {
+    echohive?: {
+      openMain: () => Promise<void>
+      toggleOrb: () => Promise<boolean>
+      getBackendUrl: () => Promise<string>
+    }
+  }
+}

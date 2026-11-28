@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agents.orchestrator import OrchestratorAgent
+from app.agents.worker_manager import WorkerManager
+from app.config import ConfigManager
+from app.memory.store import MemoryStore
+from app.models import WakeWordEntry, WorkerStatus
+from app.voice.wakeword import build_keywords_file_content, phrase_to_sherpa_zh_tokens
+
+
+def test_chinese_custom_wakeword_tokenization():
+    tokens = phrase_to_sherpa_zh_tokens("小灵小灵")
+    assert "x" in tokens
+    assert "l" in tokens
+    kw_file = build_keywords_file_content(
+        [
+            WakeWordEntry(id="1", phrase="小灵小灵", boosting_score=1.8, trigger_threshold=0.25, enabled=True),
+            WakeWordEntry(id="2", phrase="禁用词", enabled=False),
+        ]
+    )
+    assert "@小灵小灵" in kw_file
+    assert "@禁用词" not in kw_file
+    assert ":1.80 #0.25" in kw_file
+
+
+def test_memory_store_persistence_and_recall(tmp_path: Path):
+    store = MemoryStore(db_path=tmp_path / "test_mem.db")
+    store.add_memory("用户主要使用 Python 3.12 和 Electron 开发桌面应用", category="preference", importance=5)
+    store.add_memory("明天下午三点开项目评审会", category="note", importance=3)
+
+    recalled = store.recall("Electron 桌面应用开发", limit=2)
+    assert len(recalled) >= 1
+    assert "Electron" in recalled[0].content
+
+    msg = store.add_message("user", "你好灵犀", source="voice")
+    hist = store.list_messages(limit=10)
+    assert any(m.id == msg.id for m in hist)
+
+
+@pytest.mark.asyncio
+async def test_hierarchical_non_blocking_worker_and_orchestrator(tmp_path: Path):
+    cfg_mgr = ConfigManager(path=tmp_path / "config.json")
+    mem_store = MemoryStore(db_path=tmp_path / "mem.db")
+    events = []
+
+    async def on_event(etype, payload):
+        events.append((etype, payload))
+
+    wm = WorkerManager(config_manager=cfg_mgr, on_event=on_event)
+    orch = OrchestratorAgent(config_manager=cfg_mgr, memory_store=mem_store, worker_manager=wm)
+
+    # Dispatch a real background PowerShell command via custom_cli
+    task = await wm.dispatch_task(
+        title="后台测试任务",
+        instruction="Start-Sleep -Milliseconds 300; Write-Output 'WORKER_DONE_OK'",
+        adapter="custom_cli",
+        workspace=str(tmp_path),
+    )
+
+    # Immediately talk to top-level orchestrator while worker is still running -> must NOT block or interrupt worker
+    _, reply = await orch.handle_user_message("查看当前任务进度", source="text")
+    assert task.id in reply.content
+
+    # Wait for background worker to finish
+    for _ in range(30):
+        t = wm.get_task(task.id)
+        if t and t.status in (WorkerStatus.COMPLETED, WorkerStatus.FAILED):
+            break
+        await asyncio.sleep(0.15)
+
+    done_task = wm.get_task(task.id)
+    assert done_task is not None
+    assert done_task.status == WorkerStatus.COMPLETED
+    assert "WORKER_DONE_OK" in done_task.result
+
+
+def test_fastapi_endpoints():
+    from app.main import app
+
+    client = TestClient(app)
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["ok"] is True
+
+    voices = client.get("/api/voice/voices")
+    assert voices.status_code == 200
+    assert len(voices.json()) >= 1
+
+    models = client.get("/api/models")
+    assert models.status_code == 200
+    assert len(models.json()) == 3
