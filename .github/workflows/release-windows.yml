@@ -1,4 +1,4 @@
-name: Build & Release Windows EXE
+name: Build & Release Desktop (Windows & macOS)
 
 on:
   push:
@@ -50,17 +50,76 @@ jobs:
         working-directory: desktop
         run: pnpm run dist:win
 
-      - name: Upload build artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: EchoHive-Windows-x64
           path: |
             desktop/release/*.exe
 
-      - name: Publish GitHub Release
+      - name: Publish Windows Release Assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
             desktop/release/*.exe
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Install PortAudio for sounddevice
+        run: brew install portaudio
+
+      - name: Install Python dependencies & PyInstaller
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r backend/requirements.txt pyinstaller
+
+      - name: Build standalone macOS Python backend
+        run: |
+          chmod +x backend/build_backend.sh
+          ./backend/build_backend.sh
+
+      - name: Install Desktop dependencies
+        working-directory: desktop
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build macOS DMG & ZIP (Apple Silicon arm64)
+        working-directory: desktop
+        run: pnpm run dist:mac
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EchoHive-macOS-arm64
+          path: |
+            desktop/release/*.dmg
+            desktop/release/*.zip
+
+      - name: Publish macOS Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            desktop/release/*.dmg
+            desktop/release/*.zip

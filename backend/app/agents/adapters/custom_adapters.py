@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import httpx
 
@@ -20,8 +21,15 @@ class CustomCliAdapter(WorkerAdapter):
         on_progress: ProgressCallback,
         cancel_event: asyncio.Event,
     ) -> str:
-        exe = _resolve_executable(adapter_cfg.command or "powershell")
-        extra = list(adapter_cfg.extra_args or ["-NoProfile", "-Command"])
+        default_cmd = "powershell" if sys.platform == "win32" else "/bin/zsh"
+        default_args = ["-NoProfile", "-Command"] if sys.platform == "win32" else ["-lc"]
+        cmd = adapter_cfg.command or default_cmd
+        if sys.platform != "win32" and cmd.lower() == "powershell":
+            cmd = default_cmd
+            extra = default_args
+        else:
+            extra = list(adapter_cfg.extra_args or default_args)
+        exe = _resolve_executable(cmd)
         args = [exe, *extra, task.instruction]
         await on_progress("正在执行自定义命令行工作智能体...")
         await on_log(f"$ {exe} {' '.join(extra)} {task.instruction}")

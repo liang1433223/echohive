@@ -15,12 +15,16 @@ def _resolve_executable(cmd: str) -> str:
     resolved = shutil.which(cmd)
     if resolved:
         return resolved
-    # Check common Windows user locations for claude/codex/gemini
+    # Check common Windows / macOS user locations for claude/codex/gemini
     home = Path.home()
     candidates = [
         home / ".local" / "bin" / f"{cmd}.exe",
         home / ".local" / "bin" / f"{cmd}.cmd",
+        home / ".local" / "bin" / cmd,
         home / "AppData" / "Roaming" / "npm" / f"{cmd}.cmd",
+        home / ".npm-global" / "bin" / cmd,
+        Path("/opt/homebrew/bin") / cmd,
+        Path("/usr/local/bin") / cmd,
     ]
     for c in candidates:
         if c.exists():

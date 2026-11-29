@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 import threading
 from typing import List, Optional
 
@@ -33,6 +35,7 @@ class OfflineTtsEngine:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._sapi_voices_cache: Optional[List[VoiceProfile]] = None
+        self._say_proc: Optional[subprocess.Popen] = None
 
     @property
     def sherpa_ready(self) -> bool:
@@ -80,21 +83,56 @@ class OfflineTtsEngine:
         if self._sherpa_ready:
             voices.extend(AISHELL3_PRESETS)
 
-        sapi_voices = self._discover_sapi_voices()
-        voices.extend(sapi_voices)
+        if sys.platform == "darwin":
+            voices.extend(self._discover_macos_voices())
+        else:
+            voices.extend(self._discover_sapi_voices())
 
         if not voices:
             voices.append(
                 VoiceProfile(
-                    id="sapi:default",
-                    name="Windows 系统默认离线音色",
-                    engine="windows_sapi",
+                    id="macos:default" if sys.platform == "darwin" else "sapi:default",
+                    name="macOS 系统默认离线音色" if sys.platform == "darwin" else "Windows 系统默认离线音色",
+                    engine="macos_say" if sys.platform == "darwin" else "windows_sapi",
                     language="zh-CN",
                     gender="unknown",
-                    description="系统自带 SAPI5 离线语音",
+                    description="系统自带本地离线语音",
                 )
             )
         return voices
+
+    def _discover_macos_voices(self) -> List[VoiceProfile]:
+        if self._sapi_voices_cache is not None:
+            return self._sapi_voices_cache
+        found: List[VoiceProfile] = []
+        try:
+            out = subprocess.check_output(["say", "-v", "?"], text=True, timeout=5)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                name = parts[0]
+                locale = ""
+                for tok in parts[1:4]:
+                    if "_" in tok and len(tok) <= 8:
+                        locale = tok
+                        break
+                if locale and not (locale.startswith("zh") or locale.startswith("en")):
+                    continue
+                found.append(
+                    VoiceProfile(
+                        id=f"macos:{name}",
+                        name=f"macOS 离线 · {name} ({locale or 'system'})",
+                        engine="macos_say",
+                        language=locale.replace("_", "-") if locale else "zh-CN",
+                        gender="unknown",
+                        description="macOS 原生离线语音，零下载即开即用",
+                    )
+                )
+        except Exception as exc:
+            logger.warning("Failed to enumerate macOS say voices: %s", exc)
+        self._sapi_voices_cache = found[:24]
+        return self._sapi_voices_cache
 
     def _discover_sapi_voices(self) -> List[VoiceProfile]:
         if self._sapi_voices_cache is not None:
@@ -133,6 +171,11 @@ class OfflineTtsEngine:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._say_proc is not None and self._say_proc.poll() is None:
+            try:
+                self._say_proc.terminate()
+            except Exception:
+                pass
         try:
             import sounddevice as sd
 
@@ -156,8 +199,23 @@ class OfflineTtsEngine:
                 except ValueError:
                     sid = 0
                 self._speak_sherpa(clean, sid, speed, tts_cfg.volume)
+            elif sys.platform == "darwin":
+                self._speak_macos(clean, voice_id, speed)
             else:
                 self._speak_sapi(clean, voice_id, speed, tts_cfg.volume)
+
+    def _speak_macos(self, text: str, voice_id: str, speed: float) -> None:
+        try:
+            cmd = ["say", "-r", str(max(100, min(320, int(190 * speed))))]
+            if voice_id.startswith("macos:") and voice_id != "macos:default":
+                cmd.extend(["-v", voice_id[len("macos:"):]])
+            cmd.append(text)
+            self._say_proc = subprocess.Popen(cmd)
+            self._say_proc.wait()
+        except Exception as exc:
+            logger.error("macOS say TTS failed: %s", exc)
+        finally:
+            self._say_proc = None
 
     def _speak_sherpa(self, text: str, speaker_id: int, speed: float, volume: float) -> None:
         try:

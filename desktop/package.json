@@ -10,6 +10,7 @@
     "build:renderer": "vite build",
     "build": "npm run build:renderer && npm run build:electron",
     "dist:win": "npm run build && electron-builder --win",
+    "dist:mac": "npm run build && electron-builder --mac",
     "start": "npm run build && electron ."
   },
   "build": {
@@ -30,6 +31,25 @@
         "filter": ["**/*"]
       }
     ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "hardenedRuntime": false,
+      "identity": null,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "灵犀智唤需要访问麦克风以实现本地离线唤醒词监听与语音对话。"
+      },
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64"]
+        }
+      ],
+      "artifactName": "EchoHive-${version}-macOS-${arch}.${ext}"
+    },
     "win": {
       "target": [
         {

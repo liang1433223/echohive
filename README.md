@@ -1,6 +1,6 @@
 # 灵犀智唤 (EchoHive)
 
-Windows 纯离线语音唤醒与分层多智能体协作桌面应用（Electron + React + Python FastAPI + Sherpa-ONNX）。
+跨平台（Windows / macOS）纯离线语音唤醒与分层多智能体协作桌面应用（Electron + React + Python FastAPI + Sherpa-ONNX）。
 
 ## 核心架构
 
@@ -22,20 +22,30 @@ Windows 纯离线语音唤醒与分层多智能体协作桌面应用（Electron 
 
 ## 快速启动
 
-### 方式一：直接下载 Windows 成品安装包（推荐）
+### 方式一：直接下载桌面成品安装包（推荐）
 
-前往 [GitHub Releases](https://github.com/liang1433223/echohive/releases) 下载（已内置独立 Python 语音与多智能体后端，无需手动安装 Python 或 Node.js）：
-- `EchoHive Setup x.x.x.exe`（Windows 安装版，支持桌面与开始菜单快捷方式）
-- `EchoHive-x.x.x-Windows-Portable.exe`（Windows 绿色便携版，双击即用）
+前往 [GitHub Releases](https://github.com/liang1433223/echohive/releases) 下载对应平台版本（均已内置独立 Python 语音与多智能体后端，无需手动安装 Python 或 Node.js）：
+- **Windows**：
+  - `EchoHive Setup x.x.x.exe`（Windows 安装版）
+  - `EchoHive-x.x.x-Windows-Portable.exe`（Windows 绿色便携版）
+- **macOS (Apple Silicon arm64)**：
+  - `EchoHive-x.x.x-macOS-arm64.dmg`（拖入 Applications 即可）
+  - `EchoHive-x.x.x-macOS-arm64.zip`
+  - 首次打开未签名包如提示“无法验证开发者”，可执行：`xattr -cr /Applications/EchoHive.app`
 
-### 方式二：源码运行或本地自行打包 EXE
+### 方式二：源码运行或本地自行打包
 
 ```powershell
-# 一键源码启动
+# Windows 一键源码启动 / 本地打包 EXE
 .\start.ps1
-
-# 一键本地打包 Windows EXE（输出至 desktop\release\）
 .\build-exe.ps1
+```
+
+```bash
+# macOS 一键源码启动 / 本地打包 DMG
+chmod +x start.sh build-mac.sh backend/build_backend.sh
+./start.sh
+./build-mac.sh
 ```
 
 或在开发模式分别运行：

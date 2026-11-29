@@ -17,6 +17,10 @@ appdata = os.environ.get("APPDATA")
 if appdata:
     DEST_DIRS.append(Path(appdata) / "echohive-desktop" / "data" / "models")
     DEST_DIRS.append(Path(appdata) / "EchoHive" / "data" / "models")
+elif sys.platform == "darwin":
+    app_support = Path.home() / "Library" / "Application Support"
+    DEST_DIRS.append(app_support / "echohive-desktop" / "data" / "models")
+    DEST_DIRS.append(app_support / "EchoHive" / "data" / "models")
 
 
 def download_all() -> None:

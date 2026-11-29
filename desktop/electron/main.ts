@@ -28,7 +28,7 @@ function getAppRoot(): string {
 }
 
 function createTrayIcon() {
-  // 16x16 cyan/blue glowing dot SVG encoded as data URL
+  // Cyan/blue glowing dot SVG encoded as data URL
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
     <defs>
       <radialGradient id="g" cx="50%" cy="50%" r="50%">
@@ -40,9 +40,10 @@ function createTrayIcon() {
     <circle cx="16" cy="16" r="14" fill="url(#g)" stroke="#38bdf8" stroke-width="2"/>
     <circle cx="16" cy="16" r="5" fill="#e0f2fe"/>
   </svg>`
-  return nativeImage.createFromDataURL(
+  const img = nativeImage.createFromDataURL(
     `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`
   )
+  return process.platform === 'darwin' ? img.resize({ width: 18, height: 18 }) : img
 }
 
 function checkBackendHealth(): Promise<boolean> {
@@ -65,7 +66,8 @@ async function ensureBackendRunning(): Promise<void> {
   const env = { ...process.env, ECHOHIVE_DATA_DIR: dataDir }
 
   if (app.isPackaged) {
-    const backendExe = path.join(process.resourcesPath, 'backend', 'echohive-backend.exe')
+    const binName = process.platform === 'win32' ? 'echohive-backend.exe' : 'echohive-backend'
+    const backendExe = path.join(process.resourcesPath, 'backend', binName)
     backendProc = spawn(backendExe, ['--host', '127.0.0.1', '--port', String(BACKEND_PORT)], {
       cwd: path.dirname(backendExe),
       stdio: 'pipe',
@@ -75,8 +77,15 @@ async function ensureBackendRunning(): Promise<void> {
   } else {
     const root = getAppRoot()
     const backendDir = path.join(root, 'backend')
-    const venvPy = path.join(backendDir, '.venv', 'Scripts', 'python.exe')
-    const pythonExe = fs.existsSync(venvPy) ? venvPy : 'python'
+    const venvPy =
+      process.platform === 'win32'
+        ? path.join(backendDir, '.venv', 'Scripts', 'python.exe')
+        : path.join(backendDir, '.venv', 'bin', 'python')
+    const pythonExe = fs.existsSync(venvPy)
+      ? venvPy
+      : process.platform === 'win32'
+      ? 'python'
+      : 'python3'
 
     backendProc = spawn(
       pythonExe,
@@ -161,6 +170,10 @@ function createOrbWindow() {
     },
   })
 
+  if (process.platform === 'darwin') {
+    orbWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  }
+
   loadRoute(orbWindow, '#orb')
 }
 
@@ -225,6 +238,17 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('echohive:get-backend-url', () => BACKEND_URL)
+})
+
+app.on('activate', () => {
+  if (mainWindow) {
+    mainWindow.show()
+    mainWindow.focus()
+  }
+})
+
+app.on('before-quit', () => {
+  isQuitting = true
 })
 
 app.on('will-quit', () => {
