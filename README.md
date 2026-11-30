@@ -2,6 +2,30 @@
 
 跨平台（Windows / macOS）纯离线语音唤醒与分层多智能体协作桌面应用（Electron + React + Python FastAPI + Sherpa-ONNX）。
 
+> **核心理念**：上层「对话主智能体」负责自然语音交流、记忆管理与任务协调；下层「工作智能体（Claude Code / Codex / Gemini CLI / HTTP Agent）」在后台异步执行耗时任务——**日常聊天绝不打断正在干活的智能体，随时可语音询问进度，完成后自动汇报。**
+
+## 界面预览
+
+### 1. 主脑对话与实时语音唤醒
+支持自定义中文唤醒词实时监听（`listening_wake`）、按住说话、手动唤醒、全局快捷键 `Ctrl+Shift+Space`、透明置顶悬浮唤醒球，以及左下角实时 **Token 用量统计**（分别统计对话主脑与工作智能体消耗）。
+
+![主脑对话界面](docs/screenshots/01-chat.png)
+
+### 2. 下层工作智能体协作中心
+支持并行派发任务给本地 **Claude Code CLI**、**Codex CLI**、**Gemini CLI**、自定义命令行或 HTTP/Ollama 智能体；实时展示清晰可读的执行日志、进度摘要、单任务 Token 消耗与最终结果。
+
+![下层工作智能体协作中心](docs/screenshots/02-workers.png)
+
+### 3. 纯离线多音色 TTS 与离线模型管理
+内置 7 种精选 Sherpa-ONNX `AISHELL3` 离线神经网络男女音色 + 系统本地离线音色（即选即试听）；支持在线下载或直接导入本地离线模型压缩包/文件夹（唤醒词 `kws-zh`、语音识别 `asr-sensevoice`、多音色合成 `tts-aishell3`）。
+
+![离线多音色与模型管理](docs/screenshots/03-voice.png)
+
+### 4. 国内主流大模型一键模板与连通性检测
+内置 **DeepSeek、通义千问、智谱 GLM、Kimi、豆包 Ark、硅基流动、MiniMax、阶跃星辰、本地 Ollama、Claude、OpenAI** 一键配置模板，点选厂商后填入 API Key 并点击 **「检测连接」** 即可验证连通性与延迟。
+
+![系统设置与厂商模板](docs/screenshots/04-settings.png)
+
 ## 核心架构
 
 - **上层：对话主智能体 (Orchestrator)**
