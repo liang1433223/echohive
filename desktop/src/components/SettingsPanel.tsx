@@ -1,11 +1,131 @@
 import React, { useEffect, useState } from 'react'
-import { Save, Settings } from 'lucide-react'
+import { Save, Settings, Sparkles } from 'lucide-react'
 import { AppConfig } from '../types'
 
 interface Props {
   config: AppConfig
   onSaveConfig: (next: AppConfig) => Promise<unknown>
 }
+
+interface ProviderPreset {
+  id: string
+  name: string
+  badge: string
+  provider: 'openai_compatible' | 'anthropic' | 'ollama'
+  api_base: string
+  default_model: string
+  models: string[]
+  hint?: string
+}
+
+const PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    badge: '深度求索',
+    provider: 'openai_compatible',
+    api_base: 'https://api.deepseek.com/v1',
+    default_model: 'deepseek-chat',
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+    hint: '填入 DeepSeek API Key 即可直接使用（支持工具调度）',
+  },
+  {
+    id: 'qwen',
+    name: '通义千问',
+    badge: '阿里云百炼',
+    provider: 'openai_compatible',
+    api_base: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    default_model: 'qwen-plus',
+    models: ['qwen-plus', 'qwen-max', 'qwen-turbo', 'qwen2.5-72b-instruct'],
+    hint: '填入阿里云百炼 DashScope API Key 即可',
+  },
+  {
+    id: 'zhipu',
+    name: '智谱 GLM',
+    badge: 'BigModel',
+    provider: 'openai_compatible',
+    api_base: 'https://open.bigmodel.cn/api/paas/v4',
+    default_model: 'glm-4-plus',
+    models: ['glm-4-plus', 'glm-4-air', 'glm-4-flash'],
+    hint: 'glm-4-flash 免费高速，glm-4-plus 调度能力最强',
+  },
+  {
+    id: 'kimi',
+    name: 'Kimi',
+    badge: '月之暗面',
+    provider: 'openai_compatible',
+    api_base: 'https://api.moonshot.cn/v1',
+    default_model: 'moonshot-v1-8k',
+    models: ['moonshot-v1-8k', 'moonshot-v1-32k', 'kimi-k2-0711-preview'],
+    hint: '填入 Moonshot API Key 即可',
+  },
+  {
+    id: 'doubao',
+    name: '豆包 Ark',
+    badge: '火山引擎',
+    provider: 'openai_compatible',
+    api_base: 'https://ark.cn-beijing.volces.com/api/v3',
+    default_model: 'doubao-1-5-pro-32k-250115',
+    models: ['doubao-1-5-pro-32k-250115', 'doubao-1-5-lite-32k-250115'],
+    hint: '模型名可直接填模型 ID 或火山方舟推理接入点 ID (ep-...)',
+  },
+  {
+    id: 'siliconflow',
+    name: '硅基流动',
+    badge: 'SiliconFlow',
+    provider: 'openai_compatible',
+    api_base: 'https://api.siliconflow.cn/v1',
+    default_model: 'deepseek-ai/DeepSeek-V3',
+    models: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-72B-Instruct', 'Qwen/Qwen2.5-7B-Instruct'],
+    hint: '一站式聚合 DeepSeek / Qwen 等开源模型',
+  },
+  {
+    id: 'minimax',
+    name: 'MiniMax',
+    badge: '海螺开放平台',
+    provider: 'openai_compatible',
+    api_base: 'https://api.minimax.chat/v1',
+    default_model: 'MiniMax-Text-01',
+    models: ['MiniMax-Text-01', 'abab6.5s-chat'],
+  },
+  {
+    id: 'stepfun',
+    name: '阶跃星辰',
+    badge: 'StepFun',
+    provider: 'openai_compatible',
+    api_base: 'https://api.stepfun.com/v1',
+    default_model: 'step-2-mini',
+    models: ['step-2-mini', 'step-1-8k'],
+  },
+  {
+    id: 'ollama',
+    name: '本地 Ollama',
+    badge: '免 Key 离线',
+    provider: 'ollama',
+    api_base: 'http://127.0.0.1:11434/v1',
+    default_model: 'qwen2.5:7b',
+    models: ['qwen2.5:7b', 'qwen2.5:14b', 'deepseek-r1:8b'],
+    hint: '完全本地离线运行，无需 API Key',
+  },
+  {
+    id: 'anthropic',
+    name: 'Claude',
+    badge: 'Anthropic',
+    provider: 'anthropic',
+    api_base: 'https://api.anthropic.com',
+    default_model: 'claude-sonnet-4-20250514',
+    models: ['claude-sonnet-4-20250514', 'claude-3-5-sonnet-latest'],
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    badge: 'GPT',
+    provider: 'openai_compatible',
+    api_base: 'https://api.openai.com/v1',
+    default_model: 'gpt-4o-mini',
+    models: ['gpt-4o-mini', 'gpt-4o'],
+  },
+]
 
 export const SettingsPanel: React.FC<Props> = ({ config, onSaveConfig }) => {
   const [draft, setDraft] = useState<AppConfig>(config)
@@ -14,6 +134,24 @@ export const SettingsPanel: React.FC<Props> = ({ config, onSaveConfig }) => {
   useEffect(() => {
     setDraft(config)
   }, [config])
+
+  const activePreset = PROVIDER_PRESETS.find(
+    (p) =>
+      p.provider === draft.orchestrator.provider &&
+      draft.orchestrator.api_base.replace(/\/+$/, '') === p.api_base.replace(/\/+$/, '')
+  )
+
+  const applyPreset = (preset: ProviderPreset) => {
+    setDraft({
+      ...draft,
+      orchestrator: {
+        ...draft.orchestrator,
+        provider: preset.provider,
+        api_base: preset.api_base,
+        model: preset.default_model,
+      },
+    })
+  }
 
   const handleSave = async () => {
     await onSaveConfig(draft)
@@ -38,34 +176,60 @@ export const SettingsPanel: React.FC<Props> = ({ config, onSaveConfig }) => {
       </div>
 
       {/* Orchestrator LLM */}
-      <section className="rounded-2xl bg-surface-900/70 border border-slate-800 p-5 space-y-3.5">
-        <h3 className="text-xs font-semibold text-sky-300 uppercase tracking-wider">
-          上层对话主智能体 (Orchestrator LLM)
-        </h3>
+      <section className="rounded-2xl bg-surface-900/70 border border-slate-800 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold text-sky-300 uppercase tracking-wider">
+            上层对话主智能体 (Orchestrator LLM)
+          </h3>
+          <span className="text-[11px] text-slate-400 flex items-center gap-1">
+            <Sparkles className="w-3 h-3 text-sky-400" />
+            点选下方厂商模板后，仅需填入 API Key 并保存即可
+          </span>
+        </div>
+
+        {/* One-Click Provider Presets */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+          {PROVIDER_PRESETS.map((preset) => {
+            const isSelected = activePreset?.id === preset.id
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => applyPreset(preset)}
+                className={`text-left px-3 py-2 rounded-xl border transition-all ${
+                  isSelected
+                    ? 'bg-sky-500/15 border-sky-400/70 text-sky-100'
+                    : 'bg-surface-950/60 border-slate-800 hover:border-slate-600 text-slate-300'
+                }`}
+              >
+                <div className="text-xs font-semibold truncate">{preset.name}</div>
+                <div className="text-[10px] text-slate-400 truncate">{preset.badge}</div>
+              </button>
+            )
+          })}
+        </div>
+
+        {activePreset?.hint && (
+          <div className="text-[11px] text-sky-300/90 bg-sky-500/10 border border-sky-500/25 rounded-lg px-3 py-1.5">
+            {activePreset.hint}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <label className="text-xs text-slate-300 space-y-1">
-            <span>协议类型</span>
-            <select
-              value={draft.orchestrator.provider}
-              onChange={(e) => {
-                const provider = e.target.value
-                const api_base =
-                  provider === 'anthropic'
-                    ? 'https://api.anthropic.com'
-                    : provider === 'ollama'
-                    ? 'http://127.0.0.1:11434/v1'
-                    : 'https://api.openai.com/v1'
+            <span>API Key（本地 Ollama 可留空）</span>
+            <input
+              type="password"
+              value={draft.orchestrator.api_key}
+              onChange={(e) =>
                 setDraft({
                   ...draft,
-                  orchestrator: { ...draft.orchestrator, provider, api_base },
+                  orchestrator: { ...draft.orchestrator, api_key: e.target.value },
                 })
-              }}
-              className="w-full bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100"
-            >
-              <option value="openai_compatible">OpenAI 兼容协议 (DeepSeek / OpenAI / Qwen / 代理)</option>
-              <option value="anthropic">Anthropic 原生协议 (Claude API)</option>
-              <option value="ollama">本地 Ollama (无需 API Key)</option>
-            </select>
+              }
+              placeholder="粘贴对应厂商的 API Key (sk-...)"
+              className="w-full bg-surface-950 border border-sky-500/40 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-400"
+            />
           </label>
 
           <label className="text-xs text-slate-300 space-y-1">
@@ -78,9 +242,59 @@ export const SettingsPanel: React.FC<Props> = ({ config, onSaveConfig }) => {
                   orchestrator: { ...draft.orchestrator, model: e.target.value },
                 })
               }
-              placeholder="如 deepseek-chat / claude-3-5-sonnet-latest / qwen2.5:7b"
+              placeholder="如 deepseek-chat / qwen-plus / glm-4-plus"
               className="w-full bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100"
             />
+          </label>
+
+          {activePreset && activePreset.models.length > 0 && (
+            <div className="md:col-span-2 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-slate-400 mr-1">快捷切换模型:</span>
+              {activePreset.models.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      orchestrator: { ...draft.orchestrator, model: m },
+                    })
+                  }
+                  className={`px-2 py-0.5 rounded-md text-[11px] border transition-colors ${
+                    draft.orchestrator.model === m
+                      ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                      : 'bg-surface-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <label className="text-xs text-slate-300 space-y-1">
+            <span>协议类型</span>
+            <select
+              value={draft.orchestrator.provider}
+              onChange={(e) => {
+                const provider = e.target.value
+                const api_base =
+                  provider === 'anthropic'
+                    ? 'https://api.anthropic.com'
+                    : provider === 'ollama'
+                    ? 'http://127.0.0.1:11434/v1'
+                    : draft.orchestrator.api_base || 'https://api.openai.com/v1'
+                setDraft({
+                  ...draft,
+                  orchestrator: { ...draft.orchestrator, provider, api_base },
+                })
+              }}
+              className="w-full bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100"
+            >
+              <option value="openai_compatible">OpenAI 兼容协议 (DeepSeek / 通义 / 智谱 / Kimi / 豆包等)</option>
+              <option value="anthropic">Anthropic 原生协议 (Claude API)</option>
+              <option value="ollama">本地 Ollama (无需 API Key)</option>
+            </select>
           </label>
 
           <label className="text-xs text-slate-300 space-y-1">
@@ -93,23 +307,7 @@ export const SettingsPanel: React.FC<Props> = ({ config, onSaveConfig }) => {
                   orchestrator: { ...draft.orchestrator, api_base: e.target.value },
                 })
               }
-              className="w-full bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100"
-            />
-          </label>
-
-          <label className="text-xs text-slate-300 space-y-1">
-            <span>API Key（本地 Ollama 可留空）</span>
-            <input
-              type="password"
-              value={draft.orchestrator.api_key}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  orchestrator: { ...draft.orchestrator, api_key: e.target.value },
-                })
-              }
-              placeholder="sk-..."
-              className="w-full bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100"
+              className="w-full bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono"
             />
           </label>
         </div>
