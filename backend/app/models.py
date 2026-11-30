@@ -146,6 +146,20 @@ class AppConfig(BaseModel):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
 
+class TaskArtifact(BaseModel):
+    id: str
+    task_id: str
+    task_title: str = ""
+    adapter: str = ""
+    name: str
+    path: str
+    rel_path: str = ""
+    kind: str = "other"  # html | image | code | document | other
+    action: str = "created"  # created | modified
+    size_bytes: int = 0
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class WorkerTask(BaseModel):
     id: str
     title: str
@@ -164,6 +178,7 @@ class WorkerTask(BaseModel):
     output_tokens: int = 0
     total_tokens: int = 0
     cost_usd: float = 0.0
+    artifacts: List[TaskArtifact] = Field(default_factory=list)
 
 
 class CreateTaskRequest(BaseModel):

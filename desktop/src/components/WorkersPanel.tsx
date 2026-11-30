@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { CheckCircle2, Cpu, Loader2, Play, Square, Terminal, XCircle } from 'lucide-react'
+import { CheckCircle2, Cpu, ExternalLink, FolderOpen, Loader2, Package, Play, Square, Terminal, XCircle } from 'lucide-react'
 import { WorkerTask } from '../types'
 
 interface Props {
@@ -8,6 +8,8 @@ interface Props {
   defaultWorkspace: string
   onCreateTask: (title: string, instruction: string, adapter?: string, workspace?: string) => Promise<unknown>
   onCancelTask: (taskId: string) => Promise<unknown>
+  onOpenArtifact: (path: string) => Promise<unknown>
+  onRevealArtifact: (path: string) => Promise<unknown>
 }
 
 const ADAPTER_OPTIONS = [
@@ -24,6 +26,8 @@ export const WorkersPanel: React.FC<Props> = ({
   defaultWorkspace,
   onCreateTask,
   onCancelTask,
+  onOpenArtifact,
+  onRevealArtifact,
 }) => {
   const [title, setTitle] = useState('')
   const [instruction, setInstruction] = useState('')
@@ -180,6 +184,44 @@ export const WorkersPanel: React.FC<Props> = ({
                   </button>
                 )}
               </div>
+
+              {selectedTask.artifacts && selectedTask.artifacts.length > 0 && (
+                <div className="mt-3 p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 space-y-2">
+                  <div className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+                    <Package className="w-3.5 h-3.5" />
+                    本次任务产物 ({selectedTask.artifacts.length})
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {selectedTask.artifacts.map((a) => (
+                      <div
+                        key={a.id}
+                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-950/90 border border-slate-700/80 text-[11px]"
+                      >
+                        <span className="text-slate-100 font-medium">{a.name}</span>
+                        <span className="text-[10px] text-slate-500">
+                          ({a.action === 'created' ? '新建' : '修改'})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onOpenArtifact(a.path)}
+                          className="text-sky-400 hover:text-sky-300 flex items-center gap-0.5 ml-1"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          打开
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRevealArtifact(a.path)}
+                          className="text-slate-400 hover:text-slate-200 flex items-center gap-0.5"
+                        >
+                          <FolderOpen className="w-3 h-3" />
+                          定位
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {selectedTask.result && (
                 <div className="mt-3 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-100 whitespace-pre-wrap max-h-48 overflow-y-auto">

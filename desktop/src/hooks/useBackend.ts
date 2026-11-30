@@ -4,6 +4,7 @@ import {
   ChatMessage,
   MemoryItem,
   ModelArtifactStatus,
+  TaskArtifact,
   UsageSummary,
   VoiceProfile,
   VoiceState,
@@ -22,6 +23,7 @@ export function useBackend() {
   const [memories, setMemories] = useState<MemoryItem[]>([])
   const [voices, setVoices] = useState<VoiceProfile[]>([])
   const [models, setModels] = useState<ModelArtifactStatus[]>([])
+  const [artifacts, setArtifacts] = useState<TaskArtifact[]>([])
   const [usage, setUsage] = useState<UsageSummary>({
     orchestrator: { calls: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: 0 },
     worker: { calls: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: 0 },
@@ -67,7 +69,7 @@ export function useBackend() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [cfg, hist, tks, mems, vcs, mds, vst, usg] = await Promise.all([
+      const [cfg, hist, tks, mems, vcs, mds, vst, usg, arts] = await Promise.all([
         apiFetch<AppConfig>('/api/config'),
         apiFetch<ChatMessage[]>('/api/chat/history'),
         apiFetch<WorkerTask[]>('/api/tasks'),
@@ -76,6 +78,7 @@ export function useBackend() {
         apiFetch<ModelArtifactStatus[]>('/api/models'),
         apiFetch<VoiceStatusSnapshot>('/api/voice/status'),
         apiFetch<UsageSummary>('/api/usage'),
+        apiFetch<TaskArtifact[]>('/api/artifacts'),
       ])
       setConfig(cfg)
       setMessages(hist)
@@ -85,6 +88,7 @@ export function useBackend() {
       setModels(mds)
       setVoiceStatus(vst)
       setUsage(usg)
+      setArtifacts(arts)
       setConnected(true)
     } catch {
       setConnected(false)
@@ -145,6 +149,8 @@ export function useBackend() {
             setConfig(p as unknown as AppConfig)
           } else if (evt.type === 'usage_updated') {
             setUsage(p as unknown as UsageSummary)
+          } else if (evt.type === 'artifacts_updated') {
+            apiFetch<TaskArtifact[]>('/api/artifacts').then(setArtifacts).catch(() => {})
           }
         } catch {
           // ignore malformed ws frame
@@ -321,6 +327,40 @@ export function useBackend() {
     setUsage(res)
   }, [apiFetch])
 
+  const openArtifact = useCallback(
+    (path: string) =>
+      apiFetch('/api/artifacts/open', {
+        method: 'POST',
+        body: JSON.stringify({ path }),
+      }),
+    [apiFetch]
+  )
+
+  const revealArtifact = useCallback(
+    (path: string) =>
+      apiFetch('/api/artifacts/reveal', {
+        method: 'POST',
+        body: JSON.stringify({ path }),
+      }),
+    [apiFetch]
+  )
+
+  const previewArtifact = useCallback(
+    (path: string) =>
+      apiFetch<{ path: string; truncated: boolean; content: string }>(
+        `/api/artifacts/preview?path=${encodeURIComponent(path)}`
+      ),
+    [apiFetch]
+  )
+
+  const deleteArtifact = useCallback(
+    async (id: string) => {
+      await apiFetch(`/api/artifacts/${id}`, { method: 'DELETE' })
+      setArtifacts((prev) => prev.filter((a) => a.id !== id))
+    },
+    [apiFetch]
+  )
+
   const activeWorkerCount = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length
 
   return {
@@ -331,6 +371,7 @@ export function useBackend() {
     memories,
     voices,
     models,
+    artifacts,
     usage,
     voiceStatus,
     audioLevel,
@@ -357,5 +398,9 @@ export function useBackend() {
     testOrchestrator,
     testWorker,
     clearUsage,
+    openArtifact,
+    revealArtifact,
+    previewArtifact,
+    deleteArtifact,
   }
 }

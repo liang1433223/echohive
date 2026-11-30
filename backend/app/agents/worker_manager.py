@@ -2,16 +2,106 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid
-from typing import Any, Callable, Coroutine, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
 
 from ..config import ConfigManager
-from ..models import WorkerAdapterConfig, WorkerStatus, WorkerTask, utc_now_iso
+from ..models import TaskArtifact, WorkerAdapterConfig, WorkerStatus, WorkerTask, utc_now_iso
 from .adapters.base import WorkerAdapter
 from .adapters.cli_adapters import ClaudeCodeAdapter, CodexCliAdapter, GeminiCliAdapter
 from .adapters.custom_adapters import CustomCliAdapter, HttpAgentAdapter
 
 logger = logging.getLogger(__name__)
+
+SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    "dist",
+    "dist-electron",
+    "build",
+    "release",
+}
+
+
+def _classify_artifact_kind(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in {".html", ".htm", ".svg"}:
+        return "html"
+    if ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico"}:
+        return "image"
+    if ext in {".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cpp", ".c", ".css", ".json", ".yaml", ".yml", ".sh", ".ps1"}:
+        return "code"
+    if ext in {".md", ".txt", ".pdf", ".docx", ".xlsx", ".csv"}:
+        return "document"
+    return "other"
+
+
+def _snapshot_workspace(workspace: str, max_files: int = 4000) -> Dict[str, Tuple[float, int]]:
+    snap: Dict[str, Tuple[float, int]] = {}
+    if not workspace:
+        return snap
+    root = Path(workspace)
+    if not root.is_dir():
+        return snap
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for fname in filenames:
+            if count >= max_files:
+                return snap
+            fpath = Path(dirpath) / fname
+            try:
+                st = fpath.stat()
+                snap[str(fpath.resolve())] = (st.st_mtime, st.st_size)
+                count += 1
+            except OSError:
+                continue
+    return snap
+
+
+def _diff_workspace_artifacts(
+    task: WorkerTask,
+    before: Dict[str, Tuple[float, int]],
+    after: Dict[str, Tuple[float, int]],
+) -> List[TaskArtifact]:
+    root = Path(task.workspace).resolve() if task.workspace and Path(task.workspace).is_dir() else None
+    found: List[TaskArtifact] = []
+    for abs_path, (mtime, size) in after.items():
+        prev = before.get(abs_path)
+        if prev is None:
+            action = "created"
+        elif mtime > prev[0] + 0.01 or size != prev[1]:
+            action = "modified"
+        else:
+            continue
+        p = Path(abs_path)
+        try:
+            rel = str(p.relative_to(root)) if root else p.name
+        except ValueError:
+            rel = p.name
+        found.append(
+            TaskArtifact(
+                id=f"art-{uuid.uuid4().hex[:10]}",
+                task_id=task.id,
+                task_title=task.title,
+                adapter=task.adapter,
+                name=p.name,
+                path=abs_path,
+                rel_path=rel,
+                kind=_classify_artifact_kind(p),
+                action=action,
+                size_bytes=size,
+            )
+        )
+    # Show newly created files first, then modified
+    found.sort(key=lambda a: (a.action != "created", a.name.lower()))
+    return found[:50]
 
 EventCallback = Callable[[str, Dict[str, Any]], Coroutine[Any, Any, None]]
 TaskFinishedCallback = Callable[[WorkerTask], Coroutine[Any, Any, None]]
@@ -124,6 +214,8 @@ class WorkerManager:
             task.progress_summary = f"{task.adapter} 正在执行中..."
             await self.on_event("worker_updated", task.model_dump())
 
+            before_snap = await asyncio.to_thread(_snapshot_workspace, task.workspace)
+
             async def on_log(line: str) -> None:
                 task.logs.append(line)
                 if len(task.logs) > 400:
@@ -166,6 +258,11 @@ class WorkerManager:
                 task.error = str(exc)
                 task.progress_summary = f"执行失败: {str(exc)[:100]}"
             finally:
+                try:
+                    after_snap = await asyncio.to_thread(_snapshot_workspace, task.workspace)
+                    task.artifacts = _diff_workspace_artifacts(task, before_snap, after_snap)
+                except Exception:
+                    logger.warning("Failed to diff workspace artifacts for task %s", task.id)
                 task.finished_at = utc_now_iso()
                 await self.on_event("worker_updated", task.model_dump())
                 if self.on_task_finished:

@@ -83,6 +83,20 @@ export interface ChatMessage {
   related_task_id?: string | null
 }
 
+export interface TaskArtifact {
+  id: string
+  task_id: string
+  task_title: string
+  adapter: string
+  name: string
+  path: string
+  rel_path: string
+  kind: 'html' | 'image' | 'code' | 'document' | 'other'
+  action: 'created' | 'modified'
+  size_bytes: number
+  created_at: string
+}
+
 export interface WorkerTask {
   id: string
   title: string
@@ -101,6 +115,7 @@ export interface WorkerTask {
   output_tokens?: number
   total_tokens?: number
   cost_usd?: number
+  artifacts?: TaskArtifact[]
 }
 
 export interface RoleUsageBucket {

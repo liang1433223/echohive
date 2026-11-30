@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -84,12 +87,18 @@ async def _on_worker_finished(task: WorkerTask) -> None:
         )
         await hub.broadcast("usage_updated", memory_store.get_usage_summary())
 
+    if task.artifacts:
+        memory_store.add_artifacts(task.artifacts)
+        await hub.broadcast("artifacts_updated", {"task_id": task.id, "count": len(task.artifacts)})
+
     if cfg.memory.enabled and task.status == WorkerStatus.COMPLETED and task.result:
-        summary = f"后台任务「{task.title}」({task.adapter}) 已完成：{task.result[:240]}"
+        art_note = f"（产物: {', '.join(a.name for a in task.artifacts[:5])}）" if task.artifacts else ""
+        summary = f"后台任务「{task.title}」({task.adapter}) 已完成{art_note}：{task.result[:240]}"
         memory_store.add_memory(content=summary, category="task_summary", tags=[task.adapter], importance=3)
 
     if task.status == WorkerStatus.COMPLETED:
-        notice = f"后台工作智能体（{task.adapter}）已完成任务「{task.title}」。你可以随时向我询问详细结果。"
+        art_hint = f"，共生成/修改 {len(task.artifacts)} 个文件产物（如 {task.artifacts[0].name}），可在「工作产物」中一键打开" if task.artifacts else ""
+        notice = f"后台工作智能体（{task.adapter}）已完成任务「{task.title}」{art_hint}。"
     elif task.status == WorkerStatus.FAILED:
         notice = f"后台工作智能体（{task.adapter}）执行任务「{task.title}」时遇到错误：{task.error[:120]}"
     else:
@@ -482,6 +491,73 @@ async def clear_usage():
     summary = memory_store.get_usage_summary()
     await hub.broadcast("usage_updated", summary)
     return summary
+
+
+# --- Task Artifacts (工作产物) ---
+@app.get("/api/artifacts")
+async def list_artifacts(task_id: str = "", q: str = "", limit: int = 120):
+    return [a.model_dump() for a in memory_store.list_artifacts(task_id=task_id, query=q, limit=limit)]
+
+
+@app.delete("/api/artifacts/{artifact_id}")
+async def delete_artifact_record(artifact_id: str):
+    ok = memory_store.delete_artifact(artifact_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    return {"ok": True}
+
+
+class ArtifactPathRequest(BaseModel):
+    path: str
+
+
+@app.post("/api/artifacts/open")
+async def open_artifact(req: ArtifactPathRequest):
+    p = Path(req.path).expanduser()
+    if not p.exists():
+        raise HTTPException(status_code=404, detail=f"文件不存在: {p}")
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(p))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p)])
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"打开失败: {exc}")
+
+
+@app.post("/api/artifacts/reveal")
+async def reveal_artifact(req: ArtifactPathRequest):
+    p = Path(req.path).expanduser()
+    if not p.exists():
+        raise HTTPException(status_code=404, detail=f"文件不存在: {p}")
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", f"/select,{str(p)}"])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p.parent)])
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"定位目录失败: {exc}")
+
+
+@app.get("/api/artifacts/preview")
+async def preview_artifact(path: str):
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    if p.stat().st_size > 2 * 1024 * 1024:
+        return {"path": str(p), "truncated": True, "content": "(文件超过 2MB，请点击「打开」用系统应用查看)"}
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        truncated = len(text) > 30000
+        return {"path": str(p), "truncated": truncated, "content": text[:30000]}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取预览失败: {exc}")
 
 
 # --- Voice & Offline Models ---

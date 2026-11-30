@@ -4,6 +4,7 @@ import {
   Cpu,
   MessageSquare,
   Mic,
+  Package,
   Radio,
   Settings,
   Sparkles,
@@ -12,11 +13,12 @@ import { useBackend } from './hooks/useBackend'
 import { FloatingOrb } from './components/FloatingOrb'
 import { ChatPanel } from './components/ChatPanel'
 import { WorkersPanel } from './components/WorkersPanel'
+import { ArtifactsPanel } from './components/ArtifactsPanel'
 import { VoicePanel } from './components/VoicePanel'
 import { MemoryPanel } from './components/MemoryPanel'
 import { SettingsPanel } from './components/SettingsPanel'
 
-type Tab = 'chat' | 'workers' | 'voice' | 'memory' | 'settings'
+type Tab = 'chat' | 'workers' | 'artifacts' | 'voice' | 'memory' | 'settings'
 
 export const App: React.FC = () => {
   const isOrbRoute = window.location.hash === '#orb'
@@ -47,6 +49,12 @@ export const App: React.FC = () => {
       label: '工作智能体',
       icon: <Cpu className="w-4 h-4" />,
       badge: backend.activeWorkerCount,
+    },
+    {
+      id: 'artifacts',
+      label: '工作产物',
+      icon: <Package className="w-4 h-4" />,
+      badge: backend.artifacts.length,
     },
     { id: 'voice', label: '唤醒与音色', icon: <Mic className="w-4 h-4" /> },
     {
@@ -184,6 +192,18 @@ export const App: React.FC = () => {
             defaultWorkspace={backend.config?.workers.default_workspace || ''}
             onCreateTask={backend.createTask}
             onCancelTask={backend.cancelTask}
+            onOpenArtifact={backend.openArtifact}
+            onRevealArtifact={backend.revealArtifact}
+          />
+        )}
+
+        {tab === 'artifacts' && (
+          <ArtifactsPanel
+            artifacts={backend.artifacts}
+            onOpen={backend.openArtifact}
+            onReveal={backend.revealArtifact}
+            onPreview={backend.previewArtifact}
+            onDelete={backend.deleteArtifact}
           />
         )}
 

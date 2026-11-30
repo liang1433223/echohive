@@ -158,3 +158,38 @@ def test_token_usage_tracking(tmp_path: Path):
     assert summary["grand_total_tokens"] == 2300
     store.clear_usage()
     assert store.get_usage_summary()["grand_total_tokens"] == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_artifact_detection_and_persistence(tmp_path: Path):
+    cfg_mgr = ConfigManager(path=tmp_path / "config.json")
+    mem_store = MemoryStore(db_path=tmp_path / "art.db")
+
+    async def on_event(etype, payload):
+        pass
+
+    async def on_finished(task):
+        mem_store.add_artifacts(task.artifacts)
+
+    wm = WorkerManager(config_manager=cfg_mgr, on_event=on_event, on_task_finished=on_finished)
+    task = await wm.dispatch_task(
+        title="生成鹈鹕骑单车网页",
+        instruction="Set-Content -Path 'pelican_bike.html' -Value '<html><body>Pelican Bike</body></html>'",
+        adapter="custom_cli",
+        workspace=str(tmp_path),
+    )
+
+    for _ in range(30):
+        t = wm.get_task(task.id)
+        if t and t.status in (WorkerStatus.COMPLETED, WorkerStatus.FAILED):
+            break
+        await asyncio.sleep(0.15)
+
+    done = wm.get_task(task.id)
+    assert done is not None
+    assert done.status == WorkerStatus.COMPLETED
+    assert any(a.name == "pelican_bike.html" and a.kind == "html" and a.action == "created" for a in done.artifacts)
+
+    saved = mem_store.list_artifacts(task_id=task.id)
+    assert len(saved) >= 1
+    assert saved[0].name == "pelican_bike.html"

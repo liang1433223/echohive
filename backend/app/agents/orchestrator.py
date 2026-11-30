@@ -209,6 +209,7 @@ class OrchestratorAgent:
                         "result": task.result[-2000:],
                         "error": task.error,
                         "recent_logs": task.logs[-15:],
+                        "artifacts": [{"name": a.name, "path": a.path, "action": a.action} for a in task.artifacts],
                     },
                     ensure_ascii=False,
                 )

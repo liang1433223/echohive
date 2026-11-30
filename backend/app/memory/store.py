@@ -9,7 +9,7 @@ from threading import RLock
 from typing import List, Optional, Set
 
 from ..config import DB_PATH
-from ..models import ChatMessage, MemoryItem, utc_now_iso
+from ..models import ChatMessage, MemoryItem, TaskArtifact, utc_now_iso
 
 
 def _extract_tokens(text: str) -> Set[str]:
@@ -76,6 +76,20 @@ class MemoryStore:
                     cost_usd REAL NOT NULL DEFAULT 0.0,
                     task_id TEXT,
                     timestamp TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    task_title TEXT NOT NULL DEFAULT '',
+                    adapter TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    rel_path TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT 'other',
+                    action TEXT NOT NULL DEFAULT 'created',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
                 );
                 """
             )
@@ -304,3 +318,70 @@ class MemoryStore:
     def clear_usage(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM token_usage")
+
+    # --- Task Artifacts ---
+    def add_artifacts(self, items: List[TaskArtifact]) -> List[TaskArtifact]:
+        if not items:
+            return []
+        with self._lock, self._connect() as conn:
+            for a in items:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO artifacts
+                        (id, task_id, task_title, adapter, name, path, rel_path, kind, action, size_bytes, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        a.id,
+                        a.task_id,
+                        a.task_title,
+                        a.adapter,
+                        a.name,
+                        a.path,
+                        a.rel_path,
+                        a.kind,
+                        a.action,
+                        a.size_bytes,
+                        a.created_at,
+                    ),
+                )
+        return items
+
+    def list_artifacts(self, task_id: str = "", query: str = "", limit: int = 120) -> List[TaskArtifact]:
+        sql = "SELECT id, task_id, task_title, adapter, name, path, rel_path, kind, action, size_bytes, created_at FROM artifacts"
+        clauses: List[str] = []
+        params: List[object] = []
+        if task_id.strip():
+            clauses.append("task_id = ?")
+            params.append(task_id.strip())
+        if query.strip():
+            like = f"%{query.strip()}%"
+            clauses.append("(name LIKE ? OR path LIKE ? OR task_title LIKE ? OR kind LIKE ?)")
+            params.extend([like, like, like, like])
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            TaskArtifact(
+                id=r["id"],
+                task_id=r["task_id"],
+                task_title=r["task_title"],
+                adapter=r["adapter"],
+                name=r["name"],
+                path=r["path"],
+                rel_path=r["rel_path"],
+                kind=r["kind"],
+                action=r["action"],
+                size_bytes=int(r["size_bytes"] or 0),
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def delete_artifact(self, artifact_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
+            return cur.rowcount > 0
