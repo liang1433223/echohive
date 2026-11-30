@@ -22,6 +22,8 @@
 
 ## 快速启动
 
+> 详细图文步骤与实战案例（如「语音唤醒让后台 Claude Code 画一个鹈鹕骑单车」），请查看 **[完整使用教程 GUIDE.md](GUIDE.md)**。
+
 ### 方式一：直接下载桌面成品安装包（推荐）
 
 前往 [GitHub Releases](https://github.com/liang1433223/echohive/releases) 下载对应平台版本（均已内置独立 Python 语音与多智能体后端，无需手动安装 Python 或 Node.js）：

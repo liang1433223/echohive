@@ -120,3 +120,29 @@ def test_offline_model_import_from_folder_and_zip(tmp_path: Path):
 
     st2 = mgr.import_from_path("asr-sensevoice", zip_path)
     assert st2.installed is True
+
+
+def test_connectivity_endpoints():
+    from app.main import app
+
+    client = TestClient(app)
+    # Missing API key should return ok=False with helpful message (not 500)
+    r1 = client.post(
+        "/api/orchestrator/test",
+        json={
+            "provider": "openai_compatible",
+            "api_base": "https://api.deepseek.com/v1",
+            "api_key": "",
+            "model": "deepseek-chat",
+        },
+    )
+    assert r1.status_code == 200
+    assert r1.json()["ok"] is False
+
+    # Worker test with non-existent command should return ok=False cleanly
+    r2 = client.post(
+        "/api/workers/test",
+        json={"adapter": "claude_code", "command": "nonexistent_cli_xyz_12345"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["ok"] is False

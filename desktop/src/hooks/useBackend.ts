@@ -281,6 +281,30 @@ export function useBackend() {
     [apiFetch, refreshAll]
   )
 
+  const testOrchestrator = useCallback(
+    (payload: { provider: string; api_base: string; api_key: string; model: string }) =>
+      apiFetch<{ ok: boolean; latency_ms: number; reply_preview?: string; error?: string }>(
+        '/api/orchestrator/test',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      ),
+    [apiFetch]
+  )
+
+  const testWorker = useCallback(
+    (payload: { adapter: string; command?: string; endpoint?: string; api_key?: string; model?: string }) =>
+      apiFetch<{ ok: boolean; latency_ms: number; detail?: string; error?: string }>(
+        '/api/workers/test',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      ),
+    [apiFetch]
+  )
+
   const activeWorkerCount = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length
 
   return {
@@ -313,5 +337,7 @@ export function useBackend() {
     importModelPath,
     importModelFile,
     deleteModel,
+    testOrchestrator,
+    testWorker,
   }
 }

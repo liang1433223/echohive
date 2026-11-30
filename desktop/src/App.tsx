@@ -181,7 +181,12 @@ export const App: React.FC = () => {
         )}
 
         {tab === 'settings' && backend.config && (
-          <SettingsPanel config={backend.config} onSaveConfig={backend.saveConfig} />
+          <SettingsPanel
+            config={backend.config}
+            onSaveConfig={backend.saveConfig}
+            onTestOrchestrator={backend.testOrchestrator}
+            onTestWorker={backend.testWorker}
+          />
         )}
       </main>
     </div>

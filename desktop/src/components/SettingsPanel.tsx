@@ -1,10 +1,31 @@
 import React, { useEffect, useState } from 'react'
-import { Save, Settings, Sparkles } from 'lucide-react'
+import { CheckCircle2, Loader2, PlugZap, Save, Settings, Sparkles, XCircle } from 'lucide-react'
 import { AppConfig } from '../types'
+
+interface TestResult {
+  ok: boolean
+  latency_ms: number
+  reply_preview?: string
+  detail?: string
+  error?: string
+}
 
 interface Props {
   config: AppConfig
   onSaveConfig: (next: AppConfig) => Promise<unknown>
+  onTestOrchestrator: (payload: {
+    provider: string
+    api_base: string
+    api_key: string
+    model: string
+  }) => Promise<TestResult>
+  onTestWorker: (payload: {
+    adapter: string
+    command?: string
+    endpoint?: string
+    api_key?: string
+    model?: string
+  }) => Promise<TestResult>
 }
 
 interface ProviderPreset {
@@ -127,13 +148,60 @@ const PROVIDER_PRESETS: ProviderPreset[] = [
   },
 ]
 
-export const SettingsPanel: React.FC<Props> = ({ config, onSaveConfig }) => {
+export const SettingsPanel: React.FC<Props> = ({
+  config,
+  onSaveConfig,
+  onTestOrchestrator,
+  onTestWorker,
+}) => {
   const [draft, setDraft] = useState<AppConfig>(config)
   const [savedNotice, setSavedNotice] = useState(false)
+  const [testingOrch, setTestingOrch] = useState(false)
+  const [orchResult, setOrchResult] = useState<TestResult | null>(null)
+  const [testingWorker, setTestingWorker] = useState<Record<string, boolean>>({})
+  const [workerResults, setWorkerResults] = useState<Record<string, TestResult>>({})
 
   useEffect(() => {
     setDraft(config)
   }, [config])
+
+  const handleTestOrchestrator = async () => {
+    setTestingOrch(true)
+    setOrchResult(null)
+    try {
+      const res = await onTestOrchestrator({
+        provider: draft.orchestrator.provider,
+        api_base: draft.orchestrator.api_base,
+        api_key: draft.orchestrator.api_key,
+        model: draft.orchestrator.model,
+      })
+      setOrchResult(res)
+    } catch (err) {
+      setOrchResult({ ok: false, latency_ms: 0, error: String(err) })
+    } finally {
+      setTestingOrch(false)
+    }
+  }
+
+  const handleTestWorker = async (key: string) => {
+    const ad = draft.workers.adapters[key]
+    if (!ad) return
+    setTestingWorker((prev) => ({ ...prev, [key]: true }))
+    try {
+      const res = await onTestWorker({
+        adapter: key,
+        command: ad.command,
+        endpoint: ad.endpoint,
+        api_key: ad.api_key,
+        model: ad.model,
+      })
+      setWorkerResults((prev) => ({ ...prev, [key]: res }))
+    } catch (err) {
+      setWorkerResults((prev) => ({ ...prev, [key]: { ok: false, latency_ms: 0, error: String(err) } }))
+    } finally {
+      setTestingWorker((prev) => ({ ...prev, [key]: false }))
+    }
+  }
 
   const activePreset = PROVIDER_PRESETS.find(
     (p) =>
@@ -177,15 +245,55 @@ export const SettingsPanel: React.FC<Props> = ({ config, onSaveConfig }) => {
 
       {/* Orchestrator LLM */}
       <section className="rounded-2xl bg-surface-900/70 border border-slate-800 p-5 space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold text-sky-300 uppercase tracking-wider">
             上层对话主智能体 (Orchestrator LLM)
           </h3>
-          <span className="text-[11px] text-slate-400 flex items-center gap-1">
-            <Sparkles className="w-3 h-3 text-sky-400" />
-            点选下方厂商模板后，仅需填入 API Key 并保存即可
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="text-[11px] text-slate-400 hidden sm:flex items-center gap-1">
+              <Sparkles className="w-3 h-3 text-sky-400" />
+              点选厂商模板后填 Key 即可
+            </span>
+            <button
+              type="button"
+              onClick={handleTestOrchestrator}
+              disabled={testingOrch}
+              className="px-3 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 disabled:opacity-50 text-emerald-300 border border-emerald-500/35 text-xs font-medium flex items-center gap-1.5 transition-colors"
+            >
+              {testingOrch ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <PlugZap className="w-3.5 h-3.5" />
+              )}
+              {testingOrch ? '检测中...' : '检测连接'}
+            </button>
+          </div>
         </div>
+
+        {orchResult && (
+          <div
+            className={`text-xs rounded-xl px-3.5 py-2 border flex items-center gap-2 ${
+              orchResult.ok
+                ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                : 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+            }`}
+          >
+            {orchResult.ok ? (
+              <>
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  连接成功！延迟 {orchResult.latency_ms} ms
+                  {orchResult.reply_preview ? ` · 模型回复: "${orchResult.reply_preview}"` : ''}
+                </span>
+              </>
+            ) : (
+              <>
+                <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span className="break-all">连接失败：{orchResult.error}</span>
+              </>
+            )}
+          </div>
+        )}
 
         {/* One-Click Provider Presets */}
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
@@ -408,26 +516,58 @@ export const SettingsPanel: React.FC<Props> = ({ config, onSaveConfig }) => {
           {(['claude_code', 'codex_cli', 'gemini_cli'] as const).map((key) => {
             const ad = draft.workers.adapters[key]
             if (!ad) return null
+            const res = workerResults[key]
             return (
-              <label key={key} className="text-xs text-slate-300 space-y-1">
-                <span>{key} 可执行命令路径</span>
-                <input
-                  value={ad.command}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      workers: {
-                        ...draft.workers,
-                        adapters: {
-                          ...draft.workers.adapters,
-                          [key]: { ...ad, command: e.target.value },
+              <div key={key} className="space-y-1.5">
+                <span className="text-xs text-slate-300 block">{key} 可执行命令路径</span>
+                <div className="flex gap-1.5">
+                  <input
+                    value={ad.command}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        workers: {
+                          ...draft.workers,
+                          adapters: {
+                            ...draft.workers.adapters,
+                            [key]: { ...ad, command: e.target.value },
+                          },
                         },
-                      },
-                    })
-                  }
-                  className="w-full bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono"
-                />
-              </label>
+                      })
+                    }
+                    className="flex-1 bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleTestWorker(key)}
+                    disabled={testingWorker[key]}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs flex items-center gap-1 shrink-0"
+                  >
+                    {testingWorker[key] ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <PlugZap className="w-3.5 h-3.5 text-amber-400" />
+                    )}
+                    检测
+                  </button>
+                </div>
+                {res && (
+                  <div
+                    className={`text-[11px] flex items-center gap-1 ${
+                      res.ok ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    {res.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate" title={res.ok ? res.detail : res.error}>
+                      {res.ok ? `已连通 (${res.latency_ms}ms) ${res.detail}` : res.error}
+                    </span>
+                  </div>
+                )}
+              </div>
             )
           })}
         </div>

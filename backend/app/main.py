@@ -4,13 +4,17 @@ import asyncio
 import logging
 import shutil
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
+import httpx
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+
+from .agents.adapters.cli_adapters import _resolve_executable
 
 from .agents.orchestrator import OrchestratorAgent
 from .agents.worker_manager import WorkerManager
@@ -206,6 +210,160 @@ async def patch_config(partial: Dict[str, Any]):
     voice_pipeline.reload_engines()
     await hub.broadcast("config_updated", saved.model_dump())
     return saved
+
+
+class TestOrchestratorRequest(BaseModel):
+    provider: str
+    api_base: str
+    api_key: str = ""
+    model: str
+
+
+@app.post("/api/orchestrator/test")
+async def test_orchestrator_connection(req: TestOrchestratorRequest):
+    """Test whether the top-level Orchestrator LLM endpoint & key are reachable."""
+    t0 = time.monotonic()
+    provider = req.provider.strip()
+    api_base = req.api_base.strip().rstrip("/")
+    api_key = req.api_key.strip()
+    model = req.model.strip()
+
+    if not api_base:
+        return {"ok": False, "latency_ms": 0, "error": "API Base URL 不能为空"}
+    if provider != "ollama" and not api_key:
+        return {"ok": False, "latency_ms": 0, "error": "请先填写 API Key"}
+    if not model:
+        return {"ok": False, "latency_ms": 0, "error": "请填写模型名称"}
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            if provider == "anthropic":
+                url = f"{api_base}/v1/messages" if not api_base.endswith("/messages") else api_base
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                }
+                payload = {
+                    "model": model,
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                blocks = data.get("content", [])
+                preview = next((b.get("text", "") for b in blocks if b.get("type") == "text"), "OK")
+            else:
+                url = f"{api_base}/chat/completions" if not api_base.endswith("/chat/completions") else api_base
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                payload = {
+                    "model": model,
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                preview = (
+                    data.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "OK")
+                )
+
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return {"ok": True, "latency_ms": latency_ms, "reply_preview": str(preview).strip()[:60]}
+    except httpx.HTTPStatusError as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        body = exc.response.text[:180] if exc.response is not None else str(exc)
+        return {
+            "ok": False,
+            "latency_ms": latency_ms,
+            "error": f"HTTP {exc.response.status_code}: {body}",
+        }
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return {"ok": False, "latency_ms": latency_ms, "error": str(exc)}
+
+
+class TestWorkerRequest(BaseModel):
+    adapter: str
+    command: str = ""
+    endpoint: str = ""
+    api_key: str = ""
+    model: str = ""
+
+
+@app.post("/api/workers/test")
+async def test_worker_connection(req: TestWorkerRequest):
+    """Verify whether a worker adapter CLI exists & runs, or an HTTP agent endpoint is reachable."""
+    t0 = time.monotonic()
+    if req.adapter == "http_agent":
+        endpoint = req.endpoint.strip()
+        if not endpoint:
+            return {"ok": False, "latency_ms": 0, "error": "未填写 HTTP Endpoint"}
+        try:
+            headers = {"Content-Type": "application/json"}
+            if req.api_key:
+                headers["Authorization"] = f"Bearer {req.api_key}"
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(
+                    endpoint,
+                    headers=headers,
+                    json={
+                        "model": req.model or "gpt-4o-mini",
+                        "max_tokens": 12,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                resp.raise_for_status()
+            return {
+                "ok": True,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "detail": f"HTTP 智能体连通 ({endpoint})",
+            }
+        except Exception as exc:
+            return {"ok": False, "latency_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}
+
+    cmd = req.command.strip() or {
+        "claude_code": "claude",
+        "codex_cli": "codex",
+        "gemini_cli": "gemini",
+    }.get(req.adapter, "")
+    if not cmd:
+        return {"ok": False, "latency_ms": 0, "error": "未填写可执行命令"}
+
+    resolved = _resolve_executable(cmd)
+    if not (shutil.which(resolved) or Path(resolved).exists()):
+        return {
+            "ok": False,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": f"未找到可执行文件: {cmd}（请确认已安装并加入 PATH）",
+        }
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            resolved,
+            "--version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        version_text = out.decode("utf-8", errors="replace").strip().splitlines()
+        first_line = version_text[0][:80] if version_text else "可用"
+        return {
+            "ok": True,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "detail": f"{resolved} ({first_line})",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": f"找到路径 {resolved}，但检测执行失败: {exc}",
+        }
 
 
 # --- Chat (Top-level Orchestrator) ---
