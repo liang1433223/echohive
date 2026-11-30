@@ -27,23 +27,28 @@ function getAppRoot(): string {
   return path.resolve(__dirname, '..', '..')
 }
 
+function loadAppIcon(): Electron.NativeImage {
+  const candidates = [
+    path.join(__dirname, '..', 'assets', 'icon.png'),
+    path.join(process.resourcesPath || '', 'assets', 'icon.png'),
+  ]
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      const img = nativeImage.createFromPath(p)
+      if (!img.isEmpty()) {
+        return img
+      }
+    }
+  }
+  return nativeImage.createEmpty()
+}
+
 function createTrayIcon() {
-  // Cyan/blue glowing dot SVG encoded as data URL
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-    <defs>
-      <radialGradient id="g" cx="50%" cy="50%" r="50%">
-        <stop offset="0%" stop-color="#7dd3fc"/>
-        <stop offset="65%" stop-color="#0284c7"/>
-        <stop offset="100%" stop-color="#0f172a"/>
-      </radialGradient>
-    </defs>
-    <circle cx="16" cy="16" r="14" fill="url(#g)" stroke="#38bdf8" stroke-width="2"/>
-    <circle cx="16" cy="16" r="5" fill="#e0f2fe"/>
-  </svg>`
-  const img = nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`
-  )
-  return process.platform === 'darwin' ? img.resize({ width: 18, height: 18 }) : img
+  const img = loadAppIcon()
+  if (img.isEmpty()) return img
+  return process.platform === 'darwin'
+    ? img.resize({ width: 18, height: 18 })
+    : img.resize({ width: 32, height: 32 })
 }
 
 function checkBackendHealth(): Promise<boolean> {
@@ -124,13 +129,16 @@ function loadRoute(win: BrowserWindow, hash: string) {
 }
 
 function createMainWindow() {
+  const appIcon = loadAppIcon()
   mainWindow = new BrowserWindow({
     width: 1240,
     height: 800,
     minWidth: 960,
     minHeight: 640,
     title: '灵犀智唤 EchoHive',
+    icon: appIcon.isEmpty() ? undefined : appIcon,
     backgroundColor: '#0b0e14',
+    skipTaskbar: false,
     show: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -142,10 +150,12 @@ function createMainWindow() {
   mainWindow.setMenuBarVisibility(false)
   loadRoute(mainWindow, '#main')
 
+  // Clicking close minimizes to taskbar instead of hiding completely,
+  // so the user always sees EchoHive running in both the taskbar and system tray.
   mainWindow.on('close', (e) => {
     if (!isQuitting) {
       e.preventDefault()
-      mainWindow?.hide()
+      mainWindow?.minimize()
     }
   })
 }
@@ -179,13 +189,22 @@ function createOrbWindow() {
 
 function createTray() {
   tray = new Tray(createTrayIcon())
-  tray.setToolTip('灵犀智唤 EchoHive — 离线语音唤醒与多智能体协作')
+  tray.setToolTip('灵犀智唤 EchoHive — 正在后台运行（双击打开主控台）')
+  const showMain = () => {
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  }
   const menu = Menu.buildFromTemplate([
     {
       label: '打开主控台',
+      click: showMain,
+    },
+    {
+      label: '最小化到任务栏',
       click: () => {
-        mainWindow?.show()
-        mainWindow?.focus()
+        mainWindow?.minimize()
       },
     },
     {
@@ -209,10 +228,8 @@ function createTray() {
     },
   ])
   tray.setContextMenu(menu)
-  tray.on('double-click', () => {
-    mainWindow?.show()
-    mainWindow?.focus()
-  })
+  tray.on('click', showMain)
+  tray.on('double-click', showMain)
 }
 
 app.whenReady().then(async () => {
@@ -227,6 +244,7 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('echohive:open-main', () => {
+    if (mainWindow?.isMinimized()) mainWindow.restore()
     mainWindow?.show()
     mainWindow?.focus()
   })

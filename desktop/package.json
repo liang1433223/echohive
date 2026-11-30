@@ -22,6 +22,7 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
+      "assets/**/*",
       "package.json"
     ],
     "extraResources": [
@@ -29,10 +30,16 @@
         "from": "../backend/dist/echohive-backend",
         "to": "backend",
         "filter": ["**/*"]
+      },
+      {
+        "from": "assets",
+        "to": "assets",
+        "filter": ["**/*"]
       }
     ],
     "mac": {
       "category": "public.app-category.productivity",
+      "icon": "assets/icon.png",
       "hardenedRuntime": false,
       "identity": null,
       "extendInfo": {
@@ -51,6 +58,7 @@
       "artifactName": "EchoHive-${version}-macOS-${arch}.${ext}"
     },
     "win": {
+      "icon": "assets/icon.ico",
       "target": [
         {
           "target": "nsis",
