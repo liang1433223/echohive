@@ -132,7 +132,9 @@ export const WorkersPanel: React.FC<Props> = ({
                   </div>
                   <div className="text-[11px] text-slate-400 flex items-center justify-between mb-1">
                     <span>{t.adapter}</span>
-                    <span className="font-mono opacity-75">{t.id}</span>
+                    <span className="font-mono opacity-75">
+                      {t.total_tokens ? `${t.total_tokens.toLocaleString()} tok` : t.id}
+                    </span>
                   </div>
                   <p className="text-[11px] text-slate-300 line-clamp-2">{t.progress_summary}</p>
                 </div>
@@ -153,6 +155,16 @@ export const WorkersPanel: React.FC<Props> = ({
                   <p className="text-xs text-slate-400 mt-1">
                     适配器: <span className="text-sky-300">{selectedTask.adapter}</span> · 工作目录:{' '}
                     <span className="font-mono text-slate-300">{selectedTask.workspace || '(默认)'}</span>
+                    {(selectedTask.total_tokens || 0) > 0 && (
+                      <>
+                        {' '}· Token:{' '}
+                        <span className="font-mono text-amber-300">
+                          输入 {(selectedTask.input_tokens || 0).toLocaleString()} / 输出{' '}
+                          {(selectedTask.output_tokens || 0).toLocaleString()} / 合计{' '}
+                          {(selectedTask.total_tokens || 0).toLocaleString()}
+                        </span>
+                      </>
+                    )}
                   </p>
                   <p className="text-xs text-slate-300 mt-1.5 bg-surface-900 px-3 py-1.5 rounded-lg border border-slate-800">
                     指令: {selectedTask.instruction}

@@ -146,3 +146,15 @@ def test_connectivity_endpoints():
     )
     assert r2.status_code == 200
     assert r2.json()["ok"] is False
+
+
+def test_token_usage_tracking(tmp_path: Path):
+    store = MemoryStore(db_path=tmp_path / "usage.db")
+    store.record_usage("orchestrator", "deepseek-chat", input_tokens=120, output_tokens=80)
+    store.record_usage("worker", "claude_code", input_tokens=1500, output_tokens=600, cost_usd=0.012, task_id="task-1")
+    summary = store.get_usage_summary()
+    assert summary["orchestrator"]["total_tokens"] == 200
+    assert summary["worker"]["total_tokens"] == 2100
+    assert summary["grand_total_tokens"] == 2300
+    store.clear_usage()
+    assert store.get_usage_summary()["grand_total_tokens"] == 0

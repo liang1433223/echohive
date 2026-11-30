@@ -112,6 +112,38 @@ export const App: React.FC = () => {
           </button>
 
           <div className="p-2.5 rounded-xl bg-surface-950/80 border border-slate-800 text-[11px] space-y-1">
+            <div className="flex items-center justify-between text-slate-300 font-medium">
+              <span>Token 用量统计</span>
+              <button
+                type="button"
+                onClick={() => backend.clearUsage()}
+                title="清零统计"
+                className="text-[10px] text-slate-500 hover:text-rose-400"
+              >
+                清零
+              </button>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">对话主脑</span>
+              <span className="font-mono text-sky-300">
+                {backend.usage.orchestrator.total_tokens.toLocaleString()}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">工作智能体</span>
+              <span className="font-mono text-amber-300">
+                {backend.usage.worker.total_tokens.toLocaleString()}
+              </span>
+            </div>
+            <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
+              <span className="text-slate-400">合计 Tokens</span>
+              <span className="font-mono text-emerald-300 font-semibold">
+                {backend.usage.grand_total_tokens.toLocaleString()}
+              </span>
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-xl bg-surface-950/80 border border-slate-800 text-[11px] space-y-1">
             <div className="flex items-center justify-between">
               <span className="text-slate-400">本地服务</span>
               <span className={backend.connected ? 'text-emerald-400' : 'text-rose-400'}>

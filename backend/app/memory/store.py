@@ -65,6 +65,18 @@ class MemoryStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS token_usage (
+                    id TEXT PRIMARY KEY,
+                    role_type TEXT NOT NULL,
+                    source_name TEXT NOT NULL DEFAULT '',
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    task_id TEXT,
+                    timestamp TEXT NOT NULL
+                );
                 """
             )
 
@@ -195,3 +207,100 @@ class MemoryStore:
             created_at=r["created_at"],
             updated_at=r["updated_at"],
         )
+
+    # --- Token Usage Tracking ---
+    def record_usage(
+        self,
+        role_type: str,  # 'orchestrator' | 'worker'
+        source_name: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        total_tokens: Optional[int] = None,
+        cost_usd: float = 0.0,
+        task_id: Optional[str] = None,
+    ) -> dict:
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        tot_tok = int(total_tokens) if total_tokens is not None and total_tokens > 0 else (in_tok + out_tok)
+        rec = {
+            "id": f"use-{uuid.uuid4().hex[:10]}",
+            "role_type": role_type,
+            "source_name": source_name,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": tot_tok,
+            "cost_usd": float(cost_usd or 0.0),
+            "task_id": task_id,
+            "timestamp": utc_now_iso(),
+        }
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO token_usage
+                    (id, role_type, source_name, input_tokens, output_tokens, total_tokens, cost_usd, task_id, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec["id"],
+                    rec["role_type"],
+                    rec["source_name"],
+                    rec["input_tokens"],
+                    rec["output_tokens"],
+                    rec["total_tokens"],
+                    rec["cost_usd"],
+                    rec["task_id"],
+                    rec["timestamp"],
+                ),
+            )
+        return rec
+
+    def get_usage_summary(self, recent_limit: int = 20) -> dict:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT role_type,
+                       COUNT(*) AS calls,
+                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM token_usage
+                GROUP BY role_type
+                """
+            ).fetchall()
+
+            recent_rows = conn.execute(
+                """
+                SELECT id, role_type, source_name, input_tokens, output_tokens, total_tokens, cost_usd, task_id, timestamp
+                FROM token_usage
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (recent_limit,),
+            ).fetchall()
+
+        summary = {
+            "orchestrator": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cost_usd": 0.0},
+            "worker": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cost_usd": 0.0},
+        }
+        for r in rows:
+            rt = r["role_type"]
+            if rt in summary:
+                summary[rt] = {
+                    "calls": int(r["calls"]),
+                    "input_tokens": int(r["input_tokens"]),
+                    "output_tokens": int(r["output_tokens"]),
+                    "total_tokens": int(r["total_tokens"]),
+                    "cost_usd": round(float(r["cost_usd"]), 6),
+                }
+
+        grand_total = summary["orchestrator"]["total_tokens"] + summary["worker"]["total_tokens"]
+        return {
+            **summary,
+            "grand_total_tokens": grand_total,
+            "recent": [dict(r) for r in recent_rows],
+        }
+
+    def clear_usage(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM token_usage")

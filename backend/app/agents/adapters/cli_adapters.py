@@ -4,11 +4,12 @@ import asyncio
 import json
 import os
 import shutil
+import time
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from ...models import WorkerAdapterConfig, WorkerTask
-from .base import LogCallback, ProgressCallback, WorkerAdapter
+from .base import LogCallback, ProgressCallback, UsageCallback, WorkerAdapter
 
 
 def _resolve_executable(cmd: str) -> str:
@@ -39,6 +40,7 @@ async def _run_streaming_process(
     on_progress: ProgressCallback,
     cancel_event: asyncio.Event,
     parse_claude_stream_json: bool = False,
+    on_usage: Optional[UsageCallback] = None,
 ) -> str:
     work_dir = cwd if (cwd and Path(cwd).is_dir()) else os.getcwd()
     env = os.environ.copy()
@@ -54,6 +56,10 @@ async def _run_streaming_process(
 
     output_lines: List[str] = []
     final_result_text = ""
+    last_thinking_update = 0.0
+    total_in = 0
+    total_out = 0
+    total_cost = 0.0
 
     async def watch_cancel():
         await cancel_event.wait()
@@ -78,25 +84,89 @@ async def _run_streaming_process(
                 try:
                     evt = json.loads(line)
                     etype = evt.get("type", "")
+
+                    if etype == "system":
+                        subtype = evt.get("subtype", "")
+                        if subtype == "thinking_tokens":
+                            est = int(evt.get("estimated_tokens") or 0)
+                            now = time.monotonic()
+                            if now - last_thinking_update >= 1.5:
+                                last_thinking_update = now
+                                await on_progress(f"深度思考中...（已思考约 {est} tokens）")
+                            continue
+                        if subtype == "init":
+                            model_name = evt.get("model", "")
+                            sid = str(evt.get("session_id", ""))[:8]
+                            await on_log(f"[Claude 初始化] 模型: {model_name or 'default'} · 会话: {sid}")
+                            await on_progress("Claude Code 已就绪，开始分析任务...")
+                            continue
+                        # Silently skip other noisy internal system/hook telemetry frames
+                        continue
+
                     if etype == "assistant":
                         msg = evt.get("message", {})
+                        usage = msg.get("usage") or {}
+                        if usage:
+                            in_t = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_input_tokens") or 0) + int(usage.get("cache_creation_input_tokens") or 0)
+                            out_t = int(usage.get("output_tokens") or 0)
+                            if in_t or out_t:
+                                total_in = max(total_in, in_t)
+                                total_out += out_t
+                                if on_usage:
+                                    await on_usage(total_in, total_out, total_in + total_out, total_cost)
+
                         for block in msg.get("content", []):
-                            if block.get("type") == "text" and block.get("text"):
+                            btype = block.get("type")
+                            if btype == "text" and block.get("text"):
                                 text_chunk = block["text"].strip()
                                 output_lines.append(text_chunk)
                                 await on_log(text_chunk)
                                 await on_progress(text_chunk[:120])
-                            elif block.get("type") == "tool_use":
+                            elif btype == "tool_use":
                                 tool_name = block.get("name", "tool")
-                                await on_log(f"[Claude Tool] {tool_name}")
-                                await on_progress(f"正在调用工具: {tool_name}")
-                    elif etype == "result":
+                                tool_input = block.get("input") or {}
+                                brief = ""
+                                if isinstance(tool_input, dict):
+                                    target = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("command") or tool_input.get("pattern")
+                                    if target:
+                                        brief = f" → {str(target)[:80]}"
+                                await on_log(f"[调用工具] {tool_name}{brief}")
+                                await on_progress(f"正在调用工具: {tool_name}{brief}")
+                        continue
+
+                    if etype == "user":
+                        # Summarize tool results concisely instead of dumping raw JSON
+                        msg = evt.get("message", {})
+                        for block in msg.get("content", []):
+                            if isinstance(block, dict) and block.get("type") == "tool_result":
+                                is_err = block.get("is_error")
+                                if is_err:
+                                    await on_log(f"[工具异常] {str(block.get('content', ''))[:160]}")
+                        continue
+
+                    if etype == "result":
                         res = evt.get("result", "")
                         if res:
                             final_result_text = str(res)
-                            await on_log(f"[Result] {final_result_text[:300]}")
-                    else:
-                        await on_log(line[:300])
+                        usage = evt.get("usage") or {}
+                        if usage:
+                            in_t = (
+                                int(usage.get("input_tokens") or 0)
+                                + int(usage.get("cache_read_input_tokens") or 0)
+                                + int(usage.get("cache_creation_input_tokens") or 0)
+                            )
+                            out_t = int(usage.get("output_tokens") or 0)
+                            total_in = in_t or total_in
+                            total_out = out_t or total_out
+                        total_cost = float(evt.get("total_cost_usd") or total_cost or 0.0)
+                        if on_usage and (total_in or total_out):
+                            await on_usage(total_in, total_out, total_in + total_out, total_cost)
+                        await on_log(
+                            f"[任务完成] Token 用量: 输入 {total_in} / 输出 {total_out} / 合计 {total_in + total_out}"
+                        )
+                        continue
+
+                    # Ignore unhandled verbose stream-json event types (stream_event, rate_limit_event, etc.)
                     continue
                 except json.JSONDecodeError:
                     pass
@@ -129,13 +199,14 @@ class ClaudeCodeAdapter(WorkerAdapter):
         on_log: LogCallback,
         on_progress: ProgressCallback,
         cancel_event: asyncio.Event,
+        on_usage: Optional[UsageCallback] = None,
     ) -> str:
         exe = _resolve_executable(adapter_cfg.command or "claude")
         extra = list(adapter_cfg.extra_args or [])
         use_stream_json = "--output-format" in extra and "stream-json" in extra
         args = [exe, "-p", task.instruction, *extra]
         await on_progress("正在启动 Claude Code 工作智能体...")
-        await on_log(f"$ {' '.join(args[:4])} ... (cwd={task.workspace})")
+        await on_log(f"[启动] Claude Code (工作目录: {task.workspace or '默认'})")
         return await _run_streaming_process(
             args=args,
             cwd=task.workspace,
@@ -143,6 +214,7 @@ class ClaudeCodeAdapter(WorkerAdapter):
             on_progress=on_progress,
             cancel_event=cancel_event,
             parse_claude_stream_json=use_stream_json,
+            on_usage=on_usage,
         )
 
 
@@ -156,18 +228,20 @@ class CodexCliAdapter(WorkerAdapter):
         on_log: LogCallback,
         on_progress: ProgressCallback,
         cancel_event: asyncio.Event,
+        on_usage: Optional[UsageCallback] = None,
     ) -> str:
         exe = _resolve_executable(adapter_cfg.command or "codex")
         extra = list(adapter_cfg.extra_args or ["exec"])
         args = [exe, *extra, task.instruction]
         await on_progress("正在启动 Codex CLI 工作智能体...")
-        await on_log(f"$ {exe} {' '.join(extra)} <instruction>")
+        await on_log(f"[启动] Codex CLI (工作目录: {task.workspace or '默认'})")
         return await _run_streaming_process(
             args=args,
             cwd=task.workspace,
             on_log=on_log,
             on_progress=on_progress,
             cancel_event=cancel_event,
+            on_usage=on_usage,
         )
 
 
@@ -181,16 +255,18 @@ class GeminiCliAdapter(WorkerAdapter):
         on_log: LogCallback,
         on_progress: ProgressCallback,
         cancel_event: asyncio.Event,
+        on_usage: Optional[UsageCallback] = None,
     ) -> str:
         exe = _resolve_executable(adapter_cfg.command or "gemini")
         extra = list(adapter_cfg.extra_args or [])
         args = [exe, "-p", task.instruction, *extra]
         await on_progress("正在启动 Gemini CLI 工作智能体...")
-        await on_log(f"$ {exe} -p <instruction>")
+        await on_log(f"[启动] Gemini CLI (工作目录: {task.workspace or '默认'})")
         return await _run_streaming_process(
             args=args,
             cwd=task.workspace,
             on_log=on_log,
             on_progress=on_progress,
             cancel_event=cancel_event,
+            on_usage=on_usage,
         )

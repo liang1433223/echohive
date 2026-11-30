@@ -97,6 +97,35 @@ export interface WorkerTask {
   result: string
   error: string
   logs: string[]
+  input_tokens?: number
+  output_tokens?: number
+  total_tokens?: number
+  cost_usd?: number
+}
+
+export interface RoleUsageBucket {
+  calls: number
+  input_tokens: number
+  output_tokens: number
+  total_tokens: number
+  cost_usd: number
+}
+
+export interface UsageSummary {
+  orchestrator: RoleUsageBucket
+  worker: RoleUsageBucket
+  grand_total_tokens: number
+  recent: Array<{
+    id: string
+    role_type: 'orchestrator' | 'worker'
+    source_name: string
+    input_tokens: number
+    output_tokens: number
+    total_tokens: number
+    cost_usd: number
+    task_id?: string | null
+    timestamp: string
+  }>
 }
 
 export interface MemoryItem {

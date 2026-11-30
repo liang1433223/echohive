@@ -262,6 +262,15 @@ class OrchestratorAgent:
                 resp = await client.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+                usage = data.get("usage") or {}
+                if usage:
+                    self.memory_store.record_usage(
+                        role_type="orchestrator",
+                        source_name=cfg.model or cfg.provider,
+                        input_tokens=int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
+                        output_tokens=int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
+                        total_tokens=int(usage.get("total_tokens") or 0),
+                    )
                 choice = data["choices"][0]["message"]
                 tool_calls = choice.get("tool_calls") or []
                 if not tool_calls:
@@ -314,6 +323,17 @@ class OrchestratorAgent:
                 resp = await client.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+                usage = data.get("usage") or {}
+                if usage:
+                    in_t = int(usage.get("input_tokens") or 0)
+                    out_t = int(usage.get("output_tokens") or 0)
+                    self.memory_store.record_usage(
+                        role_type="orchestrator",
+                        source_name=cfg.model or "anthropic",
+                        input_tokens=in_t,
+                        output_tokens=out_t,
+                        total_tokens=in_t + out_t,
+                    )
                 blocks = data.get("content", [])
                 tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
                 if not tool_uses:

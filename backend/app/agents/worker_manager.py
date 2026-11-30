@@ -134,6 +134,13 @@ class WorkerManager:
                 task.progress_summary = summary
                 await self.on_event("worker_updated", task.model_dump())
 
+            async def on_usage(in_t: int, out_t: int, tot_t: int, cost_usd: float) -> None:
+                task.input_tokens = in_t
+                task.output_tokens = out_t
+                task.total_tokens = tot_t
+                task.cost_usd = cost_usd
+                await self.on_event("worker_updated", task.model_dump())
+
             try:
                 result = await adapter_impl.run(
                     task=task,
@@ -141,6 +148,7 @@ class WorkerManager:
                     on_log=on_log,
                     on_progress=on_progress,
                     cancel_event=cancel_event,
+                    on_usage=on_usage,
                 )
                 if cancel_event.is_set():
                     task.status = WorkerStatus.CANCELLED

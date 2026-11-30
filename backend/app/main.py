@@ -72,6 +72,18 @@ hub = ConnectionHub()
 
 async def _on_worker_finished(task: WorkerTask) -> None:
     cfg = config_manager.get()
+    if task.total_tokens > 0 or task.input_tokens > 0 or task.output_tokens > 0:
+        memory_store.record_usage(
+            role_type="worker",
+            source_name=task.adapter,
+            input_tokens=task.input_tokens,
+            output_tokens=task.output_tokens,
+            total_tokens=task.total_tokens,
+            cost_usd=task.cost_usd,
+            task_id=task.id,
+        )
+        await hub.broadcast("usage_updated", memory_store.get_usage_summary())
+
     if cfg.memory.enabled and task.status == WorkerStatus.COMPLETED and task.result:
         summary = f"后台任务「{task.title}」({task.adapter}) 已完成：{task.result[:240]}"
         memory_store.add_memory(content=summary, category="task_summary", tags=[task.adapter], importance=3)
@@ -118,6 +130,7 @@ async def _on_voice_transcript(text: str) -> None:
     user_msg, assistant_msg = await orchestrator.handle_user_message(text, source="voice")
     await hub.broadcast("chat_message", user_msg.model_dump())
     await hub.broadcast("chat_message", assistant_msg.model_dump())
+    await hub.broadcast("usage_updated", memory_store.get_usage_summary())
     cfg = config_manager.get()
     if cfg.tts.auto_speak:
         await voice_pipeline.speak_async(assistant_msg.content)
@@ -385,6 +398,7 @@ async def post_chat(req: ChatRequest):
     user_msg, assistant_msg = await orchestrator.handle_user_message(req.text, source=req.source)
     await hub.broadcast("chat_message", user_msg.model_dump())
     await hub.broadcast("chat_message", assistant_msg.model_dump())
+    await hub.broadcast("usage_updated", memory_store.get_usage_summary())
 
     cfg = config_manager.get()
     should_speak = req.speak_reply if req.speak_reply is not None else (cfg.tts.auto_speak and req.source == "voice")
@@ -454,6 +468,20 @@ async def delete_memory(memory_id: str):
     if not ok:
         raise HTTPException(status_code=404, detail="Memory not found")
     return {"ok": True}
+
+
+# --- Token Usage ---
+@app.get("/api/usage")
+async def get_usage():
+    return memory_store.get_usage_summary()
+
+
+@app.delete("/api/usage")
+async def clear_usage():
+    memory_store.clear_usage()
+    summary = memory_store.get_usage_summary()
+    await hub.broadcast("usage_updated", summary)
+    return summary
 
 
 # --- Voice & Offline Models ---
