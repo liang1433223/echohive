@@ -435,23 +435,43 @@ export const SettingsPanel: React.FC<Props> = ({
           />
         </label>
 
-        <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={draft.orchestrator.auto_announce_worker_events}
-            onChange={(e) =>
-              setDraft({
-                ...draft,
-                orchestrator: {
-                  ...draft.orchestrator,
-                  auto_announce_worker_events: e.target.checked,
-                },
-              })
-            }
-            className="accent-sky-500"
-          />
-          下层工作智能体完成任务时自动语音汇报
-        </label>
+        <div className="flex flex-wrap items-center gap-6">
+          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draft.orchestrator.require_dispatch_confirm ?? true}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  orchestrator: {
+                    ...draft.orchestrator,
+                    require_dispatch_confirm: e.target.checked,
+                  },
+                })
+              }
+              className="accent-sky-500"
+            />
+            派发后台任务前先与我确认方案（推荐，防止一提需求就乱派单）
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draft.orchestrator.auto_announce_worker_events}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  orchestrator: {
+                    ...draft.orchestrator,
+                    auto_announce_worker_events: e.target.checked,
+                  },
+                })
+              }
+              className="accent-sky-500"
+            />
+            下层工作智能体完成任务时自动语音汇报
+          </label>
+        </div>
       </section>
 
       {/* Workers Config */}

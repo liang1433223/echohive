@@ -49,6 +49,7 @@ export interface AppConfig {
     temperature: number
     max_history_turns: number
     auto_announce_worker_events: boolean
+    require_dispatch_confirm?: boolean
     system_prompt: string
   }
   workers: {

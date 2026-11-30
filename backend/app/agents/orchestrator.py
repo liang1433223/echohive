@@ -19,7 +19,11 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "dispatch_worker_task",
-            "description": "将耗时、编码、文件操作、调研或系统任务委派给后台工作智能体（如 Claude Code、Codex、Gemini CLI、HTTP Agent），不阻塞当前对话。",
+            "description": (
+                "【谨慎调用】将编码、文件修改、调研或系统任务委派给后台工作智能体（Claude Code / Codex / Gemini CLI / HTTP Agent）。"
+                "重要规则：当用户只是聊天、咨询、提出初步想法或首次描述需求时，严禁直接调用本工具！必须先与用户讨论并简述计划、询问是否派发；"
+                "仅当用户已明确确认（如“好/可以/开始/执行吧”）或明确要求“直接/立刻派发执行”时才可调用。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -155,6 +159,17 @@ class OrchestratorAgent:
     def _build_system_prompt(self, current_query: str) -> str:
         cfg = self.config_manager.get()
         sections = [cfg.orchestrator.system_prompt.strip()]
+
+        if cfg.orchestrator.require_dispatch_confirm:
+            sections.append(
+                "## 任务派发铁律（必须严格遵守）\n"
+                "1. 你首先是用户的「对话伙伴与需求顾问」，不是见话就下单的转发器。\n"
+                "2. 普通问答、闲聊、头脑风暴、概念解释直接由你回答，绝不派发给后台工作智能体。\n"
+                "3. 当用户首次提出一个需要写代码/改文件/执行命令的需求时，**先不要调用 dispatch_worker_task**：\n"
+                "   - 先简要复述你理解的需求、提出 1-2 个关键澄清点（如有必要）和执行方案（准备交给哪个工作智能体、预期产物是什么）；\n"
+                "   - 最后问用户一句：“需要我现在派给后台去执行吗？”\n"
+                "4. 只有当用户明确回复确认（如“好的/可以/开始吧/执行/派发”），或用户原话中明确要求“立刻/直接让 xxx 去执行”时，才调用 dispatch_worker_task。"
+            )
 
         worker_summary = self.worker_manager.get_status_summary(limit=8)
         sections.append(f"## 当前后台工作智能体实时状态\n{worker_summary}")
@@ -386,7 +401,7 @@ class OrchestratorAgent:
                 return f"已按你的要求终止后台任务 {tid}（{task.title}）。"
             return f"没有找到编号为 {tid} 的后台任务。"
 
-        # 4. Dispatch to specific or default worker
+        # 4. Dispatch to specific or default worker (only when explicitly confirmed if require_dispatch_confirm is enabled)
         adapter = None
         if "claude" in lower or "克劳德" in text:
             adapter = "claude_code"
@@ -395,7 +410,18 @@ class OrchestratorAgent:
         elif "gemini" in lower:
             adapter = "gemini_cli"
 
-        if adapter or any(k in text for k in ["帮我写", "帮我改", "帮我查", "派发任务", "执行任务", "运行命令"]):
+        explicit_now = any(k in text for k in ["立刻执行", "直接执行", "马上执行", "确认派发", "直接派发", "开始执行"])
+        wants_task = adapter or any(k in text for k in ["帮我写", "帮我改", "帮我查", "派发任务", "执行任务", "运行命令"])
+
+        if wants_task:
+            cfg = self.config_manager.get()
+            if cfg.orchestrator.require_dispatch_confirm and not explicit_now:
+                chosen = adapter or cfg.workers.default_adapter
+                return (
+                    f"我理解你的需求是：「{text}」。\n"
+                    f"计划交给后台工作智能体 **{chosen}** 执行，但当前已开启「派发前先确认」保护，不会自动下单。\n"
+                    "如果确认开始，请回复 **“确认派发”** 或 **“直接执行”**，也可以先补充细节要求。"
+                )
             task = await self.worker_manager.dispatch_task(
                 title=text[:28],
                 instruction=text,

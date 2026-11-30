@@ -249,3 +249,20 @@ def test_multi_conversation_sessions(tmp_path: Path):
 
     assert store.delete_conversation(c1.id) is True
     assert c1.id not in {c.id for c in store.list_conversations()}
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_does_not_auto_dispatch_without_confirmation(tmp_path: Path):
+    cfg_mgr = ConfigManager(path=tmp_path / "config.json")
+    mem_store = MemoryStore(db_path=tmp_path / "confirm.db")
+
+    async def on_event(etype, payload):
+        pass
+
+    wm = WorkerManager(config_manager=cfg_mgr, on_event=on_event)
+    orch = OrchestratorAgent(config_manager=cfg_mgr, memory_store=mem_store, worker_manager=wm)
+
+    # First mention of a task should ask for confirmation, NOT dispatch immediately
+    _, reply = await orch.handle_user_message("帮我写一个鹈鹕骑单车网页", source="text")
+    assert len(wm.list_tasks()) == 0
+    assert "确认" in reply.content
