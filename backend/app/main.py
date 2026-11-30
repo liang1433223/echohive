@@ -115,6 +115,7 @@ worker_manager = WorkerManager(
     config_manager=config_manager,
     on_event=hub.broadcast,
     on_task_finished=_on_worker_finished,
+    memory_store=memory_store,
 )
 orchestrator = OrchestratorAgent(
     config_manager=config_manager,
@@ -453,6 +454,14 @@ async def cancel_task(task_id: str):
     return task.model_dump()
 
 
+@app.delete("/api/tasks/{task_id}")
+async def delete_task(task_id: str):
+    ok = worker_manager.delete_task(task_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return {"ok": True}
+
+
 # --- Memory ---
 @app.get("/api/memories")
 async def list_memories(q: str = "", limit: int = 100):
@@ -468,6 +477,20 @@ async def create_memory(req: CreateMemoryRequest):
         tags=req.tags,
         importance=req.importance,
     )
+    return item.model_dump()
+
+
+@app.put("/api/memories/{memory_id}")
+async def update_memory(memory_id: str, req: CreateMemoryRequest):
+    item = memory_store.update_memory(
+        memory_id=memory_id,
+        content=req.content,
+        category=req.category,
+        tags=req.tags,
+        importance=req.importance,
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="Memory not found")
     return item.model_dump()
 
 

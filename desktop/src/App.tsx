@@ -192,6 +192,7 @@ export const App: React.FC = () => {
             defaultWorkspace={backend.config?.workers.default_workspace || ''}
             onCreateTask={backend.createTask}
             onCancelTask={backend.cancelTask}
+            onDeleteTask={backend.deleteTask}
             onOpenArtifact={backend.openArtifact}
             onRevealArtifact={backend.revealArtifact}
           />
@@ -228,6 +229,7 @@ export const App: React.FC = () => {
             memories={backend.memories}
             onSaveConfig={backend.saveConfig}
             onAddMemory={backend.addMemory}
+            onUpdateMemory={backend.updateMemory}
             onDeleteMemory={backend.deleteMemory}
           />
         )}

@@ -9,7 +9,7 @@ from threading import RLock
 from typing import List, Optional, Set
 
 from ..config import DB_PATH
-from ..models import ChatMessage, MemoryItem, TaskArtifact, utc_now_iso
+from ..models import ChatMessage, MemoryItem, TaskArtifact, WorkerStatus, WorkerTask, utc_now_iso
 
 
 def _extract_tokens(text: str) -> Set[str]:
@@ -90,6 +90,27 @@ class MemoryStore:
                     action TEXT NOT NULL DEFAULT 'created',
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS worker_tasks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    instruction TEXT NOT NULL,
+                    adapter TEXT NOT NULL,
+                    workspace TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    progress_summary TEXT NOT NULL DEFAULT '',
+                    result TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    logs_json TEXT NOT NULL DEFAULT '[]',
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    artifacts_json TEXT NOT NULL DEFAULT '[]'
                 );
                 """
             )
@@ -185,6 +206,34 @@ class MemoryStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             return cur.rowcount > 0
+
+    def update_memory(
+        self,
+        memory_id: str,
+        content: str,
+        category: str = "fact",
+        tags: Optional[List[str]] = None,
+        importance: int = 3,
+    ) -> Optional[MemoryItem]:
+        now = utc_now_iso()
+        clean_tags = [t.strip() for t in (tags or []) if t.strip()]
+        imp = max(1, min(5, int(importance)))
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE memories
+                SET category = ?, content = ?, tags = ?, importance = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (category, content.strip(), json.dumps(clean_tags, ensure_ascii=False), imp, now, memory_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT id, category, content, tags, importance, created_at, updated_at FROM memories WHERE id = ?",
+                (memory_id,),
+            ).fetchone()
+        return self._row_to_memory(row) if row else None
 
     def recall(self, query: str, limit: int = 6) -> List[MemoryItem]:
         all_items = self.list_memories(limit=300)
@@ -384,4 +433,88 @@ class MemoryStore:
     def delete_artifact(self, artifact_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
+            return cur.rowcount > 0
+
+    # --- Worker Tasks Persistence ---
+    def save_task(self, task: WorkerTask) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO worker_tasks (
+                    id, title, instruction, adapter, workspace, status,
+                    created_at, started_at, finished_at, progress_summary,
+                    result, error, logs_json, input_tokens, output_tokens,
+                    total_tokens, cost_usd, artifacts_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task.id,
+                    task.title,
+                    task.instruction,
+                    task.adapter,
+                    task.workspace,
+                    task.status.value,
+                    task.created_at,
+                    task.started_at,
+                    task.finished_at,
+                    task.progress_summary,
+                    task.result,
+                    task.error,
+                    json.dumps(task.logs[-300:], ensure_ascii=False),
+                    int(task.input_tokens or 0),
+                    int(task.output_tokens or 0),
+                    int(task.total_tokens or 0),
+                    float(task.cost_usd or 0.0),
+                    json.dumps([a.model_dump() for a in task.artifacts], ensure_ascii=False),
+                ),
+            )
+
+    def list_saved_tasks(self, limit: int = 100) -> List[WorkerTask]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM worker_tasks ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        tasks: List[WorkerTask] = []
+        for r in rows:
+            try:
+                logs = json.loads(r["logs_json"]) if r["logs_json"] else []
+            except Exception:
+                logs = []
+            try:
+                raw_arts = json.loads(r["artifacts_json"]) if r["artifacts_json"] else []
+                arts = [TaskArtifact.model_validate(a) for a in raw_arts]
+            except Exception:
+                arts = []
+            try:
+                st = WorkerStatus(r["status"])
+            except Exception:
+                st = WorkerStatus.COMPLETED
+            tasks.append(
+                WorkerTask(
+                    id=r["id"],
+                    title=r["title"],
+                    instruction=r["instruction"],
+                    adapter=r["adapter"],
+                    workspace=r["workspace"],
+                    status=st,
+                    created_at=r["created_at"],
+                    started_at=r["started_at"],
+                    finished_at=r["finished_at"],
+                    progress_summary=r["progress_summary"],
+                    result=r["result"],
+                    error=r["error"],
+                    logs=logs,
+                    input_tokens=int(r["input_tokens"] or 0),
+                    output_tokens=int(r["output_tokens"] or 0),
+                    total_tokens=int(r["total_tokens"] or 0),
+                    cost_usd=float(r["cost_usd"] or 0.0),
+                    artifacts=arts,
+                )
+            )
+        return tasks
+
+    def delete_saved_task(self, task_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM worker_tasks WHERE id = ?", (task_id,))
             return cur.rowcount > 0

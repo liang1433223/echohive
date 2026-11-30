@@ -225,6 +225,14 @@ export function useBackend() {
     [apiFetch]
   )
 
+  const deleteTask = useCallback(
+    async (taskId: string) => {
+      await apiFetch(`/api/tasks/${taskId}`, { method: 'DELETE' })
+      setTasks((prev) => prev.filter((t) => t.id !== taskId))
+    },
+    [apiFetch]
+  )
+
   const addMemory = useCallback(
     async (content: string, category: string, tags: string[], importance: number) => {
       const item = await apiFetch<MemoryItem>('/api/memories', {
@@ -232,6 +240,18 @@ export function useBackend() {
         body: JSON.stringify({ content, category, tags, importance }),
       })
       setMemories((prev) => [item, ...prev])
+      return item
+    },
+    [apiFetch]
+  )
+
+  const updateMemory = useCallback(
+    async (id: string, content: string, category: string, tags: string[], importance: number) => {
+      const item = await apiFetch<MemoryItem>(`/api/memories/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ content, category, tags, importance }),
+      })
+      setMemories((prev) => prev.map((m) => (m.id === id ? item : m)))
       return item
     },
     [apiFetch]
@@ -384,7 +404,9 @@ export function useBackend() {
     saveConfig,
     createTask,
     cancelTask,
+    deleteTask,
     addMemory,
+    updateMemory,
     deleteMemory,
     triggerWake,
     startPtt,

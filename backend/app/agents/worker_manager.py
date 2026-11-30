@@ -115,10 +115,12 @@ class WorkerManager:
         config_manager: ConfigManager,
         on_event: EventCallback,
         on_task_finished: Optional[TaskFinishedCallback] = None,
+        memory_store: Optional[Any] = None,
     ):
         self.config_manager = config_manager
         self.on_event = on_event
         self.on_task_finished = on_task_finished
+        self.memory_store = memory_store
         self._tasks: Dict[str, WorkerTask] = {}
         self._runners: Dict[str, asyncio.Task] = {}
         self._cancel_events: Dict[str, asyncio.Event] = {}
@@ -130,6 +132,35 @@ class WorkerManager:
             "custom_cli": CustomCliAdapter(),
             "http_agent": HttpAgentAdapter(),
         }
+        self._restore_persisted_tasks()
+
+    def _restore_persisted_tasks(self) -> None:
+        if not self.memory_store:
+            return
+        try:
+            for t in self.memory_store.list_saved_tasks(limit=100):
+                if t.status in (WorkerStatus.QUEUED, WorkerStatus.RUNNING):
+                    t.status = WorkerStatus.CANCELLED
+                    t.progress_summary = "应用关闭时任务已中断"
+                    t.finished_at = t.finished_at or utc_now_iso()
+                    self.memory_store.save_task(t)
+                self._tasks[t.id] = t
+        except Exception:
+            logger.exception("Failed to restore persisted worker tasks")
+
+    def _persist(self, task: WorkerTask) -> None:
+        if self.memory_store:
+            try:
+                self.memory_store.save_task(task)
+            except Exception:
+                logger.warning("Failed to persist task %s", task.id)
+
+    def delete_task(self, task_id: str) -> bool:
+        existed = task_id in self._tasks
+        self._tasks.pop(task_id, None)
+        if self.memory_store:
+            existed = self.memory_store.delete_saved_task(task_id) or existed
+        return existed
 
     def list_tasks(self) -> List[WorkerTask]:
         return sorted(self._tasks.values(), key=lambda t: t.created_at, reverse=True)
@@ -175,6 +206,7 @@ class WorkerManager:
             progress_summary="已入队，等待工作智能体接手...",
         )
         self._tasks[task_id] = task
+        self._persist(task)
         cancel_event = asyncio.Event()
         self._cancel_events[task_id] = cancel_event
 
@@ -197,6 +229,7 @@ class WorkerManager:
         task.status = WorkerStatus.CANCELLED
         task.finished_at = utc_now_iso()
         task.progress_summary = "已被用户取消"
+        self._persist(task)
         await self.on_event("worker_updated", task.model_dump())
         return task
 
@@ -264,6 +297,7 @@ class WorkerManager:
                 except Exception:
                     logger.warning("Failed to diff workspace artifacts for task %s", task.id)
                 task.finished_at = utc_now_iso()
+                self._persist(task)
                 await self.on_event("worker_updated", task.model_dump())
                 if self.on_task_finished:
                     try:

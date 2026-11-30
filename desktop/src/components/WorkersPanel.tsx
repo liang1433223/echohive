@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { CheckCircle2, Cpu, ExternalLink, FolderOpen, Loader2, Package, Play, Square, Terminal, XCircle } from 'lucide-react'
+import { CheckCircle2, Cpu, ExternalLink, FolderOpen, Loader2, Package, Play, Square, Terminal, Trash2, XCircle } from 'lucide-react'
 import { WorkerTask } from '../types'
 
 interface Props {
@@ -8,6 +8,7 @@ interface Props {
   defaultWorkspace: string
   onCreateTask: (title: string, instruction: string, adapter?: string, workspace?: string) => Promise<unknown>
   onCancelTask: (taskId: string) => Promise<unknown>
+  onDeleteTask: (taskId: string) => Promise<unknown>
   onOpenArtifact: (path: string) => Promise<unknown>
   onRevealArtifact: (path: string) => Promise<unknown>
 }
@@ -26,6 +27,7 @@ export const WorkersPanel: React.FC<Props> = ({
   defaultWorkspace,
   onCreateTask,
   onCancelTask,
+  onDeleteTask,
   onOpenArtifact,
   onRevealArtifact,
 }) => {
@@ -174,13 +176,22 @@ export const WorkersPanel: React.FC<Props> = ({
                     指令: {selectedTask.instruction}
                   </p>
                 </div>
-                {(selectedTask.status === 'running' || selectedTask.status === 'queued') && (
+                {(selectedTask.status === 'running' || selectedTask.status === 'queued') ? (
                   <button
                     onClick={() => onCancelTask(selectedTask.id)}
                     className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-xs flex items-center gap-1 shrink-0"
                   >
                     <Square className="w-3 h-3" />
                     终止任务
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => onDeleteTask(selectedTask.id)}
+                    title="删除该历史任务记录"
+                    className="px-2.5 py-1.5 rounded-lg bg-surface-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 border border-slate-700 text-xs flex items-center gap-1 shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    删除记录
                   </button>
                 )}
               </div>

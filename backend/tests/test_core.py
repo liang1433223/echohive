@@ -193,3 +193,41 @@ async def test_worker_artifact_detection_and_persistence(tmp_path: Path):
     saved = mem_store.list_artifacts(task_id=task.id)
     assert len(saved) >= 1
     assert saved[0].name == "pelican_bike.html"
+
+
+@pytest.mark.asyncio
+async def test_worker_task_persists_across_restart_and_memory_update(tmp_path: Path):
+    cfg_mgr = ConfigManager(path=tmp_path / "config.json")
+    mem_store = MemoryStore(db_path=tmp_path / "persist.db")
+
+    async def on_event(etype, payload):
+        pass
+
+    wm1 = WorkerManager(config_manager=cfg_mgr, on_event=on_event, memory_store=mem_store)
+    task = await wm1.dispatch_task(
+        title="持久化测试任务",
+        instruction="Write-Output 'PERSIST_OK'",
+        adapter="custom_cli",
+        workspace=str(tmp_path),
+    )
+    for _ in range(30):
+        t = wm1.get_task(task.id)
+        if t and t.status in (WorkerStatus.COMPLETED, WorkerStatus.FAILED):
+            break
+        await asyncio.sleep(0.15)
+
+    # Simulate app restart with a fresh WorkerManager reading the same SQLite store
+    wm2 = WorkerManager(config_manager=cfg_mgr, on_event=on_event, memory_store=mem_store)
+    restored = wm2.get_task(task.id)
+    assert restored is not None
+    assert restored.status == WorkerStatus.COMPLETED
+    assert "PERSIST_OK" in restored.result
+
+    # Verify memory update API
+    m = mem_store.add_memory("旧内容", category="note", tags=["a"], importance=2)
+    updated = mem_store.update_memory(m.id, "新详细内容", category="preference", tags=["b", "c"], importance=5)
+    assert updated is not None
+    assert updated.content == "新详细内容"
+    assert updated.category == "preference"
+    assert updated.tags == ["b", "c"]
+    assert updated.importance == 5
