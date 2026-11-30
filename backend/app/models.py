@@ -188,8 +188,18 @@ class CreateTaskRequest(BaseModel):
     workspace: Optional[str] = None
 
 
+class ConversationSession(BaseModel):
+    id: str
+    title: str = "新对话"
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    message_count: int = 0
+    last_preview: str = ""
+
+
 class ChatMessage(BaseModel):
     id: str
+    conversation_id: str = "default"
     role: str  # user | assistant | system
     content: str
     timestamp: str = Field(default_factory=utc_now_iso)
@@ -201,6 +211,7 @@ class ChatRequest(BaseModel):
     text: str
     source: str = "text"
     speak_reply: Optional[bool] = None
+    conversation_id: Optional[str] = None
 
 
 class MemoryItem(BaseModel):

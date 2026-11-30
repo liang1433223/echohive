@@ -231,3 +231,21 @@ async def test_worker_task_persists_across_restart_and_memory_update(tmp_path: P
     assert updated.category == "preference"
     assert updated.tags == ["b", "c"]
     assert updated.importance == 5
+
+
+def test_multi_conversation_sessions(tmp_path: Path):
+    store = MemoryStore(db_path=tmp_path / "convs.db")
+    c1 = store.create_conversation("新对话")
+    c2 = store.create_conversation("项目规划")
+
+    store.add_message("user", "帮我画一个鹈鹕骑单车", conversation_id=c1.id)
+    store.add_message("user", "讨论一下架构设计", conversation_id=c2.id)
+
+    convs = {c.id: c for c in store.list_conversations()}
+    assert convs[c1.id].title == "帮我画一个鹈鹕骑单车"
+    assert convs[c1.id].message_count == 1
+    assert len(store.list_messages(conversation_id=c1.id)) == 1
+    assert len(store.list_messages(conversation_id=c2.id)) == 1
+
+    assert store.delete_conversation(c1.id) is True
+    assert c1.id not in {c.id for c in store.list_conversations()}

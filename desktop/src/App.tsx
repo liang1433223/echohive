@@ -170,11 +170,16 @@ export const App: React.FC = () => {
       <main className="flex-1 overflow-hidden">
         {tab === 'chat' && (
           <ChatPanel
+            conversations={backend.conversations}
+            activeConversationId={backend.activeConversationId}
             messages={backend.messages}
             voiceStatus={backend.voiceStatus}
             audioLevel={backend.audioLevel}
             sending={backend.sendingChat}
             activeWorkers={backend.activeWorkerCount}
+            onSelectConversation={backend.selectConversation}
+            onCreateConversation={backend.createConversation}
+            onDeleteConversation={backend.deleteConversation}
             onSend={backend.sendChat}
             onClear={backend.clearHistory}
             onWake={backend.triggerWake}

@@ -9,7 +9,7 @@ from threading import RLock
 from typing import List, Optional, Set
 
 from ..config import DB_PATH
-from ..models import ChatMessage, MemoryItem, TaskArtifact, WorkerStatus, WorkerTask, utc_now_iso
+from ..models import ChatMessage, ConversationSession, MemoryItem, TaskArtifact, WorkerStatus, WorkerTask, utc_now_iso
 
 
 def _extract_tokens(text: str) -> Set[str]:
@@ -47,8 +47,16 @@ class MemoryStore:
         with self._lock, self._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '新对话',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS messages (
                     id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL DEFAULT 'default',
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     timestamp TEXT NOT NULL,
@@ -114,6 +122,111 @@ class MemoryStore:
                 );
                 """
             )
+            # Safe schema migration for existing DBs created before conversation_id existed
+            cols = [r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
+            if "conversation_id" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN conversation_id TEXT NOT NULL DEFAULT 'default'")
+
+            # Ensure at least one conversation exists
+            cnt = conn.execute("SELECT COUNT(*) AS c FROM conversations").fetchone()["c"]
+            if cnt == 0:
+                now = utc_now_iso()
+                conn.execute(
+                    "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    ("default", "默认对话", now, now),
+                )
+
+    # --- Conversations ---
+    def ensure_conversation(self, conv_id: Optional[str] = None) -> str:
+        with self._lock, self._connect() as conn:
+            if conv_id:
+                row = conn.execute("SELECT id FROM conversations WHERE id = ?", (conv_id,)).fetchone()
+                if row:
+                    return row["id"]
+            row = conn.execute("SELECT id FROM conversations ORDER BY updated_at DESC LIMIT 1").fetchone()
+            if row:
+                return row["id"]
+            now = utc_now_iso()
+            new_id = f"conv-{uuid.uuid4().hex[:8]}"
+            conn.execute(
+                "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (new_id, "新对话", now, now),
+            )
+            return new_id
+
+    def create_conversation(self, title: str = "新对话") -> ConversationSession:
+        now = utc_now_iso()
+        cid = f"conv-{uuid.uuid4().hex[:8]}"
+        clean_title = title.strip() or "新对话"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (cid, clean_title, now, now),
+            )
+        return ConversationSession(id=cid, title=clean_title, created_at=now, updated_at=now)
+
+    def list_conversations(self, limit: int = 60) -> List[ConversationSession]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.title, c.created_at, c.updated_at,
+                       COUNT(m.id) AS message_count,
+                       COALESCE((
+                           SELECT m2.content FROM messages m2
+                           WHERE m2.conversation_id = c.id
+                           ORDER BY m2.timestamp DESC LIMIT 1
+                       ), '') AS last_preview
+                FROM conversations c
+                LEFT JOIN messages m ON m.conversation_id = c.id
+                GROUP BY c.id
+                ORDER BY c.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            ConversationSession(
+                id=r["id"],
+                title=r["title"],
+                created_at=r["created_at"],
+                updated_at=r["updated_at"],
+                message_count=int(r["message_count"] or 0),
+                last_preview=str(r["last_preview"] or "")[:60],
+            )
+            for r in rows
+        ]
+
+    def rename_conversation(self, conv_id: str, title: str) -> Optional[ConversationSession]:
+        clean = title.strip()
+        if not clean:
+            return None
+        now = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (clean, now, conv_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        for c in self.list_conversations(limit=100):
+            if c.id == conv_id:
+                return c
+        return None
+
+    def delete_conversation(self, conv_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
+            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            deleted = cur.rowcount > 0
+            # Keep at least one conversation available
+            cnt = conn.execute("SELECT COUNT(*) AS c FROM conversations").fetchone()["c"]
+            if cnt == 0:
+                now = utc_now_iso()
+                conn.execute(
+                    "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (f"conv-{uuid.uuid4().hex[:8]}", "新对话", now, now),
+                )
+            return deleted
 
     # --- Chat History ---
     def add_message(
@@ -122,31 +235,55 @@ class MemoryStore:
         content: str,
         source: str = "text",
         related_task_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
     ) -> ChatMessage:
+        cid = self.ensure_conversation(conversation_id)
+        now = utc_now_iso()
         msg = ChatMessage(
             id=f"msg-{uuid.uuid4().hex[:10]}",
+            conversation_id=cid,
             role=role,
             content=content,
-            timestamp=utc_now_iso(),
+            timestamp=now,
             source=source,
             related_task_id=related_task_id,
         )
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO messages (id, role, content, timestamp, source, related_task_id) VALUES (?, ?, ?, ?, ?, ?)",
-                (msg.id, msg.role, msg.content, msg.timestamp, msg.source, msg.related_task_id),
+                "INSERT INTO messages (id, conversation_id, role, content, timestamp, source, related_task_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (msg.id, msg.conversation_id, msg.role, msg.content, msg.timestamp, msg.source, msg.related_task_id),
             )
+            # Auto-title new conversations on first user message
+            if role == "user":
+                row = conn.execute("SELECT title FROM conversations WHERE id = ?", (cid,)).fetchone()
+                if row and row["title"] in ("新对话", "默认对话"):
+                    auto_title = content.strip().replace("\n", " ")[:20]
+                    if auto_title:
+                        conn.execute(
+                            "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                            (auto_title, now, cid),
+                        )
+                        return msg
+            conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, cid))
         return msg
 
-    def list_messages(self, limit: int = 50) -> List[ChatMessage]:
+    def list_messages(self, limit: int = 50, conversation_id: Optional[str] = None) -> List[ChatMessage]:
+        cid = self.ensure_conversation(conversation_id)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, role, content, timestamp, source, related_task_id FROM messages ORDER BY timestamp DESC LIMIT ?",
-                (limit,),
+                """
+                SELECT id, conversation_id, role, content, timestamp, source, related_task_id
+                FROM messages
+                WHERE conversation_id = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (cid, limit),
             ).fetchall()
         items = [
             ChatMessage(
                 id=r["id"],
+                conversation_id=r["conversation_id"],
                 role=r["role"],
                 content=r["content"],
                 timestamp=r["timestamp"],
@@ -157,9 +294,12 @@ class MemoryStore:
         ]
         return items
 
-    def clear_messages(self) -> None:
+    def clear_messages(self, conversation_id: Optional[str] = None) -> None:
         with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM messages")
+            if conversation_id:
+                conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+            else:
+                conn.execute("DELETE FROM messages")
 
     # --- Long-Term Memories ---
     def add_memory(

@@ -71,6 +71,7 @@ config_manager = ConfigManager()
 model_manager = ModelManager()
 memory_store = MemoryStore()
 hub = ConnectionHub()
+active_conversation_id: str = memory_store.ensure_conversation()
 
 
 async def _on_worker_finished(task: WorkerTask) -> None:
@@ -104,8 +105,15 @@ async def _on_worker_finished(task: WorkerTask) -> None:
     else:
         return
 
-    msg = memory_store.add_message("assistant", notice, source="worker_event", related_task_id=task.id)
+    msg = memory_store.add_message(
+        "assistant",
+        notice,
+        source="worker_event",
+        related_task_id=task.id,
+        conversation_id=active_conversation_id,
+    )
     await hub.broadcast("chat_message", msg.model_dump())
+    await hub.broadcast("conversations_updated", {})
 
     if cfg.orchestrator.auto_announce_worker_events and cfg.tts.auto_speak:
         asyncio.create_task(voice_pipeline.speak_async(notice))
@@ -137,9 +145,12 @@ async def _on_wake_detected(phrase: str) -> None:
 
 
 async def _on_voice_transcript(text: str) -> None:
-    user_msg, assistant_msg = await orchestrator.handle_user_message(text, source="voice")
+    user_msg, assistant_msg = await orchestrator.handle_user_message(
+        text, source="voice", conversation_id=active_conversation_id
+    )
     await hub.broadcast("chat_message", user_msg.model_dump())
     await hub.broadcast("chat_message", assistant_msg.model_dump())
+    await hub.broadcast("conversations_updated", {})
     await hub.broadcast("usage_updated", memory_store.get_usage_summary())
     cfg = config_manager.get()
     if cfg.tts.auto_speak:
@@ -389,25 +400,82 @@ async def test_worker_connection(req: TestWorkerRequest):
         }
 
 
-# --- Chat (Top-level Orchestrator) ---
+# --- Conversations & Chat (Top-level Orchestrator) ---
+class ConversationTitleRequest(BaseModel):
+    title: str = "新对话"
+
+
+@app.get("/api/conversations")
+async def list_conversations():
+    return {
+        "active_id": active_conversation_id,
+        "items": [c.model_dump() for c in memory_store.list_conversations(limit=80)],
+    }
+
+
+@app.post("/api/conversations")
+async def create_conversation(req: ConversationTitleRequest):
+    global active_conversation_id
+    conv = memory_store.create_conversation(req.title)
+    active_conversation_id = conv.id
+    await hub.broadcast("conversations_updated", {"active_id": active_conversation_id})
+    return conv.model_dump()
+
+
+@app.post("/api/conversations/{conv_id}/activate")
+async def activate_conversation(conv_id: str):
+    global active_conversation_id
+    active_conversation_id = memory_store.ensure_conversation(conv_id)
+    return {"active_id": active_conversation_id}
+
+
+@app.put("/api/conversations/{conv_id}")
+async def rename_conversation(conv_id: str, req: ConversationTitleRequest):
+    conv = memory_store.rename_conversation(conv_id, req.title)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    await hub.broadcast("conversations_updated", {"active_id": active_conversation_id})
+    return conv.model_dump()
+
+
+@app.delete("/api/conversations/{conv_id}")
+async def delete_conversation(conv_id: str):
+    global active_conversation_id
+    ok = memory_store.delete_conversation(conv_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    active_conversation_id = memory_store.ensure_conversation()
+    await hub.broadcast("conversations_updated", {"active_id": active_conversation_id})
+    return {"ok": True, "active_id": active_conversation_id}
+
+
 @app.get("/api/chat/history")
-async def get_chat_history(limit: int = 80):
-    return [m.model_dump() for m in memory_store.list_messages(limit=limit)]
+async def get_chat_history(limit: int = 80, conversation_id: Optional[str] = None):
+    cid = conversation_id or active_conversation_id
+    return [m.model_dump() for m in memory_store.list_messages(limit=limit, conversation_id=cid)]
 
 
 @app.delete("/api/chat/history")
-async def clear_chat_history():
-    memory_store.clear_messages()
+async def clear_chat_history(conversation_id: Optional[str] = None):
+    cid = conversation_id or active_conversation_id
+    memory_store.clear_messages(conversation_id=cid)
+    await hub.broadcast("conversations_updated", {"active_id": active_conversation_id})
     return {"ok": True}
 
 
 @app.post("/api/chat")
 async def post_chat(req: ChatRequest):
+    global active_conversation_id
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="消息不能为空")
-    user_msg, assistant_msg = await orchestrator.handle_user_message(req.text, source=req.source)
+    cid = memory_store.ensure_conversation(req.conversation_id or active_conversation_id)
+    active_conversation_id = cid
+    user_msg, assistant_msg = await orchestrator.handle_user_message(
+        req.text, source=req.source, conversation_id=cid
+    )
     await hub.broadcast("chat_message", user_msg.model_dump())
     await hub.broadcast("chat_message", assistant_msg.model_dump())
+    await hub.broadcast("conversations_updated", {"active_id": active_conversation_id})
     await hub.broadcast("usage_updated", memory_store.get_usage_summary())
 
     cfg = config_manager.get()

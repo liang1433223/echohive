@@ -122,8 +122,14 @@ class OrchestratorAgent:
         self.memory_store = memory_store
         self.worker_manager = worker_manager
 
-    async def handle_user_message(self, user_text: str, source: str = "text") -> Tuple[ChatMessage, ChatMessage]:
-        user_msg = self.memory_store.add_message("user", user_text, source=source)
+    async def handle_user_message(
+        self,
+        user_text: str,
+        source: str = "text",
+        conversation_id: Optional[str] = None,
+    ) -> Tuple[ChatMessage, ChatMessage]:
+        cid = self.memory_store.ensure_conversation(conversation_id)
+        user_msg = self.memory_store.add_message("user", user_text, source=source, conversation_id=cid)
         cfg = self.config_manager.get()
 
         # Build dynamic system prompt with live worker snapshot and recalled long-term memories
@@ -136,14 +142,14 @@ class OrchestratorAgent:
         else:
             try:
                 if provider == "anthropic":
-                    reply_text = await self._call_anthropic(system_prompt)
+                    reply_text = await self._call_anthropic(system_prompt, conversation_id=cid)
                 else:
-                    reply_text = await self._call_openai_compatible(system_prompt)
+                    reply_text = await self._call_openai_compatible(system_prompt, conversation_id=cid)
             except Exception as exc:
                 logger.exception("Orchestrator LLM call failed")
                 reply_text = f"主对话模型请求失败（{exc}）。你可以在设置中检查 API 配置，或者直接使用本地指令如“让 claude code 帮我...”或“查看任务进度”。"
 
-        assistant_msg = self.memory_store.add_message("assistant", reply_text, source=source)
+        assistant_msg = self.memory_store.add_message("assistant", reply_text, source=source, conversation_id=cid)
         return user_msg, assistant_msg
 
     def _build_system_prompt(self, current_query: str) -> str:
@@ -236,9 +242,9 @@ class OrchestratorAgent:
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
-    async def _call_openai_compatible(self, system_prompt: str) -> str:
+    async def _call_openai_compatible(self, system_prompt: str, conversation_id: Optional[str] = None) -> str:
         cfg = self.config_manager.get().orchestrator
-        history = self.memory_store.list_messages(limit=cfg.max_history_turns)
+        history = self.memory_store.list_messages(limit=cfg.max_history_turns, conversation_id=conversation_id)
 
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in history:
@@ -295,9 +301,9 @@ class OrchestratorAgent:
                     )
         return "已完成调度处理。"
 
-    async def _call_anthropic(self, system_prompt: str) -> str:
+    async def _call_anthropic(self, system_prompt: str, conversation_id: Optional[str] = None) -> str:
         cfg = self.config_manager.get().orchestrator
-        history = self.memory_store.list_messages(limit=cfg.max_history_turns)
+        history = self.memory_store.list_messages(limit=cfg.max_history_turns, conversation_id=conversation_id)
 
         messages: List[Dict[str, Any]] = []
         for m in history:

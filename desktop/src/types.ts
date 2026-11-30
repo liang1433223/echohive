@@ -74,8 +74,18 @@ export interface AppConfig {
   }
 }
 
+export interface ConversationSession {
+  id: string
+  title: string
+  created_at: string
+  updated_at: string
+  message_count: number
+  last_preview: string
+}
+
 export interface ChatMessage {
   id: string
+  conversation_id?: string
   role: 'user' | 'assistant' | 'system'
   content: string
   timestamp: string

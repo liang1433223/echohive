@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AppConfig,
   ChatMessage,
+  ConversationSession,
   MemoryItem,
   ModelArtifactStatus,
   TaskArtifact,
@@ -18,6 +19,8 @@ export function useBackend() {
   const [apiBase, setApiBase] = useState(DEFAULT_API_BASE)
   const [connected, setConnected] = useState(false)
   const [config, setConfig] = useState<AppConfig | null>(null)
+  const [conversations, setConversations] = useState<ConversationSession[]>([])
+  const [activeConversationId, setActiveConversationId] = useState<string>('default')
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [tasks, setTasks] = useState<WorkerTask[]>([])
   const [memories, setMemories] = useState<MemoryItem[]>([])
@@ -45,6 +48,10 @@ export function useBackend() {
   const [sendingChat, setSendingChat] = useState(false)
 
   const wsRef = useRef<WebSocket | null>(null)
+  const activeConvRef = useRef<string>('default')
+  useEffect(() => {
+    activeConvRef.current = activeConversationId
+  }, [activeConversationId])
 
   useEffect(() => {
     window.echohive?.getBackendUrl?.().then((u) => {
@@ -69,9 +76,9 @@ export function useBackend() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [cfg, hist, tks, mems, vcs, mds, vst, usg, arts] = await Promise.all([
+      const [cfg, convData, tks, mems, vcs, mds, vst, usg, arts] = await Promise.all([
         apiFetch<AppConfig>('/api/config'),
-        apiFetch<ChatMessage[]>('/api/chat/history'),
+        apiFetch<{ active_id: string; items: ConversationSession[] }>('/api/conversations'),
         apiFetch<WorkerTask[]>('/api/tasks'),
         apiFetch<MemoryItem[]>('/api/memories'),
         apiFetch<VoiceProfile[]>('/api/voice/voices'),
@@ -80,7 +87,13 @@ export function useBackend() {
         apiFetch<UsageSummary>('/api/usage'),
         apiFetch<TaskArtifact[]>('/api/artifacts'),
       ])
+      const targetConvId = convData.active_id || convData.items[0]?.id || 'default'
+      const hist = await apiFetch<ChatMessage[]>(
+        `/api/chat/history?conversation_id=${encodeURIComponent(targetConvId)}`
+      )
       setConfig(cfg)
+      setConversations(convData.items)
+      setActiveConversationId(targetConvId)
       setMessages(hist)
       setTasks(tks)
       setMemories(mems)
@@ -129,7 +142,13 @@ export function useBackend() {
             setLastWakePhrase(String(p.phrase || ''))
           } else if (evt.type === 'chat_message') {
             const msg = p as unknown as ChatMessage
-            setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
+            if (!msg.conversation_id || msg.conversation_id === activeConvRef.current) {
+              setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
+            }
+          } else if (evt.type === 'conversations_updated') {
+            apiFetch<{ active_id: string; items: ConversationSession[] }>('/api/conversations')
+              .then((d) => setConversations(d.items))
+              .catch(() => {})
           } else if (evt.type === 'worker_created' || evt.type === 'worker_updated') {
             const task = p as unknown as WorkerTask
             setTasks((prev) => {
@@ -174,13 +193,73 @@ export function useBackend() {
     }
   }, [apiBase, apiFetch, refreshAll])
 
+  const selectConversation = useCallback(
+    async (convId: string) => {
+      setActiveConversationId(convId)
+      await apiFetch(`/api/conversations/${convId}/activate`, { method: 'POST' })
+      const hist = await apiFetch<ChatMessage[]>(
+        `/api/chat/history?conversation_id=${encodeURIComponent(convId)}`
+      )
+      setMessages(hist)
+    },
+    [apiFetch]
+  )
+
+  const createConversation = useCallback(
+    async (title = '新对话') => {
+      const created = await apiFetch<ConversationSession>('/api/conversations', {
+        method: 'POST',
+        body: JSON.stringify({ title }),
+      })
+      setConversations((prev) => [created, ...prev])
+      setActiveConversationId(created.id)
+      setMessages([])
+      return created
+    },
+    [apiFetch]
+  )
+
+  const renameConversation = useCallback(
+    async (convId: string, title: string) => {
+      const updated = await apiFetch<ConversationSession>(`/api/conversations/${convId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ title }),
+      })
+      setConversations((prev) => prev.map((c) => (c.id === convId ? updated : c)))
+      return updated
+    },
+    [apiFetch]
+  )
+
+  const deleteConversation = useCallback(
+    async (convId: string) => {
+      const res = await apiFetch<{ ok: boolean; active_id: string }>(`/api/conversations/${convId}`, {
+        method: 'DELETE',
+      })
+      const convData = await apiFetch<{ active_id: string; items: ConversationSession[] }>('/api/conversations')
+      const nextId = res.active_id || convData.items[0]?.id || 'default'
+      setConversations(convData.items)
+      setActiveConversationId(nextId)
+      const hist = await apiFetch<ChatMessage[]>(
+        `/api/chat/history?conversation_id=${encodeURIComponent(nextId)}`
+      )
+      setMessages(hist)
+    },
+    [apiFetch]
+  )
+
   const sendChat = useCallback(
     async (text: string, speakReply?: boolean) => {
       setSendingChat(true)
       try {
         await apiFetch('/api/chat', {
           method: 'POST',
-          body: JSON.stringify({ text, source: 'text', speak_reply: speakReply }),
+          body: JSON.stringify({
+            text,
+            source: 'text',
+            speak_reply: speakReply,
+            conversation_id: activeConvRef.current,
+          }),
         })
       } finally {
         setSendingChat(false)
@@ -190,7 +269,10 @@ export function useBackend() {
   )
 
   const clearHistory = useCallback(async () => {
-    await apiFetch('/api/chat/history', { method: 'DELETE' })
+    await apiFetch(
+      `/api/chat/history?conversation_id=${encodeURIComponent(activeConvRef.current)}`,
+      { method: 'DELETE' }
+    )
     setMessages([])
   }, [apiFetch])
 
@@ -386,6 +468,8 @@ export function useBackend() {
   return {
     connected,
     config,
+    conversations,
+    activeConversationId,
     messages,
     tasks,
     memories,
@@ -399,6 +483,10 @@ export function useBackend() {
     sendingChat,
     activeWorkerCount,
     refreshAll,
+    selectConversation,
+    createConversation,
+    renameConversation,
+    deleteConversation,
     sendChat,
     clearHistory,
     saveConfig,
