@@ -6,6 +6,7 @@ import {
   Menu,
   nativeImage,
   screen,
+  systemPreferences,
   Tray,
 } from 'electron'
 import { ChildProcess, spawn } from 'child_process'
@@ -233,6 +234,13 @@ function createTray() {
 }
 
 app.whenReady().then(async () => {
+  if (process.platform === 'darwin') {
+    try {
+      await systemPreferences.askForMediaAccess('microphone')
+    } catch {
+      // ignore if denied or unsupported
+    }
+  }
   await ensureBackendRunning()
   createMainWindow()
   createOrbWindow()

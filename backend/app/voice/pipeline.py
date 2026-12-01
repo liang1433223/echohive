@@ -58,6 +58,8 @@ class VoicePipeline:
         self._has_speech: bool = False
         self._mic_error: str = ""
         self._active_device_index: Optional[int] = None
+        self._active_device_name: str = ""
+        self._active_sample_rate: int = self.SAMPLE_RATE
         self._test_capture_active: bool = False
         self._test_capture_chunks: List[np.ndarray] = []
         self._last_test_audio: Optional[np.ndarray] = None
@@ -76,6 +78,8 @@ class VoicePipeline:
             "tts_sherpa_ready": self.tts_engine.sherpa_ready,
             "mic_running": self._running and self._stream is not None,
             "mic_error": self._mic_error,
+            "mic_device_name": self._active_device_name,
+            "mic_sample_rate": self._active_sample_rate,
         }
 
     def list_input_devices(self) -> List[Dict[str, Any]]:
@@ -153,19 +157,23 @@ class VoicePipeline:
             dev_idx = cfg.wake.mic_device_index
             try:
                 dev_info = sd.query_devices(dev_idx, "input") if dev_idx is not None else sd.query_devices(kind="input")
-                native_sr = int(dev_info.get("default_samplerate") or 16000)
+                native_sr = int(dev_info.get("default_samplerate") or 48000)
+                max_ch = int(dev_info.get("max_input_channels") or 1)
+                dev_name = str(dev_info.get("name") or "")
             except Exception:
-                native_sr = 16000
-
-            # Try 16kHz first; if hardware/WASAPI rejects 16kHz, fall back to device native rate and resample
-            chosen_sr = self.SAMPLE_RATE
-            block_size = self.BLOCK_SIZE
+                native_sr = 48000
+                max_ch = 1
+                dev_name = ""
 
             def make_callback(sr: int):
                 def callback(indata, frames, time_info, status):
                     if not self._running:
                         return
-                    chunk = indata[:, 0].copy().astype(np.float32)
+                    if indata.ndim == 2 and indata.shape[1] > 1:
+                        # Mix stereo/array mic channels down to mono
+                        chunk = np.mean(indata, axis=1).astype(np.float32)
+                    else:
+                        chunk = indata[:, 0].copy().astype(np.float32)
                     if sr != self.SAMPLE_RATE:
                         chunk = self._resample_to_16k(chunk, sr)
                     try:
@@ -174,32 +182,51 @@ class VoicePipeline:
                         pass
                 return callback
 
-            try:
-                self._stream = sd.InputStream(
-                    samplerate=chosen_sr,
-                    channels=1,
-                    dtype="float32",
-                    blocksize=block_size,
-                    device=dev_idx,
-                    callback=make_callback(chosen_sr),
-                )
-                self._stream.start()
-            except Exception:
-                chosen_sr = native_sr
-                block_size = max(512, int(native_sr * 0.1))
-                self._stream = sd.InputStream(
-                    samplerate=chosen_sr,
-                    channels=1,
-                    dtype="float32",
-                    blocksize=block_size,
-                    device=dev_idx,
-                    callback=make_callback(chosen_sr),
-                )
-                self._stream.start()
+            # Try native rate first on laptops (48kHz/44.1kHz array mics often return silence or fail at 16kHz)
+            attempts = [
+                (native_sr, min(2, max(1, max_ch))),
+                (native_sr, 1),
+                (self.SAMPLE_RATE, 1),
+                (44100, 1),
+                (48000, 1),
+            ]
+            # Deduplicate attempts while preserving order
+            seen = set()
+            unique_attempts = []
+            for pair in attempts:
+                if pair not in seen:
+                    seen.add(pair)
+                    unique_attempts.append(pair)
+
+            last_err: Optional[Exception] = None
+            opened_sr = self.SAMPLE_RATE
+            for try_sr, try_ch in unique_attempts:
+                try:
+                    block_size = max(512, int(try_sr * 0.1))
+                    stream = sd.InputStream(
+                        samplerate=try_sr,
+                        channels=try_ch,
+                        dtype="float32",
+                        blocksize=block_size,
+                        device=dev_idx,
+                        callback=make_callback(try_sr),
+                    )
+                    stream.start()
+                    self._stream = stream
+                    opened_sr = try_sr
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+
+            if self._stream is None:
+                raise last_err or RuntimeError("无法以任何采样率打开麦克风流")
 
             self._active_device_index = dev_idx
+            self._active_device_name = dev_name
+            self._active_sample_rate = opened_sr
             self._mic_error = ""
-            logger.info("Microphone stream started at %dHz (device=%s)", chosen_sr, dev_idx)
+            logger.info("Microphone stream started at %dHz (device=%s %s)", opened_sr, dev_idx, dev_name)
         except Exception as exc:
             self._mic_error = str(exc)
             self._stream = None
