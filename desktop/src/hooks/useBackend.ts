@@ -3,9 +3,13 @@ import {
   AppConfig,
   ChatMessage,
   ConversationSession,
+  McpServerStatus,
   MemoryItem,
   ModelArtifactStatus,
+  PipelineStepSpec,
+  ScheduleItem,
   TaskArtifact,
+  TaskPipeline,
   UsageSummary,
   VoiceProfile,
   VoiceState,
@@ -27,6 +31,9 @@ export function useBackend() {
   const [voices, setVoices] = useState<VoiceProfile[]>([])
   const [models, setModels] = useState<ModelArtifactStatus[]>([])
   const [artifacts, setArtifacts] = useState<TaskArtifact[]>([])
+  const [pipelines, setPipelines] = useState<TaskPipeline[]>([])
+  const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([])
+  const [schedules, setSchedules] = useState<ScheduleItem[]>([])
   const [usage, setUsage] = useState<UsageSummary>({
     orchestrator: { calls: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: 0 },
     worker: { calls: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: 0 },
@@ -76,7 +83,7 @@ export function useBackend() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [cfg, convData, tks, mems, vcs, mds, vst, usg, arts] = await Promise.all([
+      const [cfg, convData, tks, mems, vcs, mds, vst, usg, arts, pipes, mcps, schs] = await Promise.all([
         apiFetch<AppConfig>('/api/config'),
         apiFetch<{ active_id: string; items: ConversationSession[] }>('/api/conversations'),
         apiFetch<WorkerTask[]>('/api/tasks'),
@@ -86,6 +93,9 @@ export function useBackend() {
         apiFetch<VoiceStatusSnapshot>('/api/voice/status'),
         apiFetch<UsageSummary>('/api/usage'),
         apiFetch<TaskArtifact[]>('/api/artifacts'),
+        apiFetch<TaskPipeline[]>('/api/pipelines'),
+        apiFetch<McpServerStatus[]>('/api/mcp/servers'),
+        apiFetch<ScheduleItem[]>('/api/schedules'),
       ])
       const targetConvId = convData.active_id || convData.items[0]?.id || 'default'
       const hist = await apiFetch<ChatMessage[]>(
@@ -102,6 +112,9 @@ export function useBackend() {
       setVoiceStatus(vst)
       setUsage(usg)
       setArtifacts(arts)
+      setPipelines(pipes)
+      setMcpServers(mcps)
+      setSchedules(schs)
       setConnected(true)
     } catch {
       setConnected(false)
@@ -170,6 +183,13 @@ export function useBackend() {
             setUsage(p as unknown as UsageSummary)
           } else if (evt.type === 'artifacts_updated') {
             apiFetch<TaskArtifact[]>('/api/artifacts').then(setArtifacts).catch(() => {})
+          } else if (evt.type === 'pipeline_updated') {
+            const pipe = p as unknown as TaskPipeline
+            setPipelines((prev) =>
+              prev.some((x) => x.id === pipe.id) ? prev.map((x) => (x.id === pipe.id ? pipe : x)) : [pipe, ...prev]
+            )
+          } else if (evt.type === 'schedules_updated') {
+            apiFetch<ScheduleItem[]>('/api/schedules').then(setSchedules).catch(() => {})
           }
         } catch {
           // ignore malformed ws frame
@@ -463,7 +483,113 @@ export function useBackend() {
     [apiFetch]
   )
 
-  const activeWorkerCount = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length
+  const approveTask = useCallback(
+    (taskId: string) => apiFetch<WorkerTask>(`/api/tasks/${taskId}/approve`, { method: 'POST' }),
+    [apiFetch]
+  )
+  const rejectTask = useCallback(
+    (taskId: string) => apiFetch<WorkerTask>(`/api/tasks/${taskId}/reject`, { method: 'POST' }),
+    [apiFetch]
+  )
+  const followupTask = useCallback(
+    (taskId: string, instruction: string) =>
+      apiFetch<WorkerTask>(`/api/tasks/${taskId}/followup`, {
+        method: 'POST',
+        body: JSON.stringify({ instruction }),
+      }),
+    [apiFetch]
+  )
+  const createPipeline = useCallback(
+    (name: string, steps: PipelineStepSpec[], workspace?: string) =>
+      apiFetch<TaskPipeline>('/api/pipelines', {
+        method: 'POST',
+        body: JSON.stringify({ name, steps, workspace }),
+      }),
+    [apiFetch]
+  )
+  const addMcpServer = useCallback(
+    async (payload: {
+      id: string
+      name: string
+      transport: 'stdio' | 'http'
+      command?: string
+      args?: string[]
+      url?: string
+    }) => {
+      const st = await apiFetch<McpServerStatus>('/api/mcp/servers', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: payload.id,
+          name: payload.name,
+          transport: payload.transport,
+          command: payload.command || '',
+          args: payload.args || [],
+          url: payload.url || '',
+          enabled: true,
+        }),
+      })
+      setMcpServers((prev) => [...prev.filter((s) => s.id !== st.id), st])
+      return st
+    },
+    [apiFetch]
+  )
+  const refreshMcpServer = useCallback(
+    async (id: string) => {
+      const st = await apiFetch<McpServerStatus>(`/api/mcp/servers/${id}/refresh`, { method: 'POST' })
+      setMcpServers((prev) => prev.map((s) => (s.id === id ? st : s)))
+      return st
+    },
+    [apiFetch]
+  )
+  const deleteMcpServer = useCallback(
+    async (id: string) => {
+      await apiFetch(`/api/mcp/servers/${id}`, { method: 'DELETE' })
+      setMcpServers((prev) => prev.filter((s) => s.id !== id))
+    },
+    [apiFetch]
+  )
+  const createSchedule = useCallback(
+    async (payload: {
+      name: string
+      schedule_type: 'interval' | 'daily'
+      interval_minutes: number
+      daily_time: string
+      action_type: 'dispatch_worker' | 'orchestrator_prompt'
+      adapter: string
+      workspace: string
+      prompt: string
+    }) => {
+      const item = await apiFetch<ScheduleItem>('/api/schedules', {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, enabled: true }),
+      })
+      setSchedules((prev) => [item, ...prev])
+      return item
+    },
+    [apiFetch]
+  )
+  const toggleSchedule = useCallback(
+    async (id: string) => {
+      const item = await apiFetch<ScheduleItem>(`/api/schedules/${id}/toggle`, { method: 'POST' })
+      setSchedules((prev) => prev.map((s) => (s.id === id ? item : s)))
+    },
+    [apiFetch]
+  )
+  const runScheduleNow = useCallback(
+    (id: string) => apiFetch(`/api/schedules/${id}/run-now`, { method: 'POST' }),
+    [apiFetch]
+  )
+  const deleteSchedule = useCallback(
+    async (id: string) => {
+      await apiFetch(`/api/schedules/${id}`, { method: 'DELETE' })
+      setSchedules((prev) => prev.filter((s) => s.id !== id))
+    },
+    [apiFetch]
+  )
+
+  const activeWorkerCount = tasks.filter(
+    (t) => t.status === 'running' || t.status === 'queued' || t.status === 'waiting_approval'
+  ).length
 
   return {
     connected,
@@ -476,6 +602,9 @@ export function useBackend() {
     voices,
     models,
     artifacts,
+    pipelines,
+    mcpServers,
+    schedules,
     usage,
     voiceStatus,
     audioLevel,
@@ -512,5 +641,16 @@ export function useBackend() {
     revealArtifact,
     previewArtifact,
     deleteArtifact,
+    approveTask,
+    rejectTask,
+    followupTask,
+    createPipeline,
+    addMcpServer,
+    refreshMcpServer,
+    deleteMcpServer,
+    createSchedule,
+    toggleSchedule,
+    runScheduleNow,
+    deleteSchedule,
   }
 }

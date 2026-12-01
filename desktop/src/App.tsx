@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import {
   Brain,
+  Clock,
   Cpu,
   MessageSquare,
   Mic,
@@ -14,11 +15,12 @@ import { FloatingOrb } from './components/FloatingOrb'
 import { ChatPanel } from './components/ChatPanel'
 import { WorkersPanel } from './components/WorkersPanel'
 import { ArtifactsPanel } from './components/ArtifactsPanel'
+import { AutomationPanel } from './components/AutomationPanel'
 import { VoicePanel } from './components/VoicePanel'
 import { MemoryPanel } from './components/MemoryPanel'
 import { SettingsPanel } from './components/SettingsPanel'
 
-type Tab = 'chat' | 'workers' | 'artifacts' | 'voice' | 'memory' | 'settings'
+type Tab = 'chat' | 'workers' | 'artifacts' | 'automation' | 'voice' | 'memory' | 'settings'
 
 export const App: React.FC = () => {
   const isOrbRoute = window.location.hash === '#orb'
@@ -55,6 +57,12 @@ export const App: React.FC = () => {
       label: '工作产物',
       icon: <Package className="w-4 h-4" />,
       badge: backend.artifacts.length,
+    },
+    {
+      id: 'automation',
+      label: '定时自动化',
+      icon: <Clock className="w-4 h-4" />,
+      badge: backend.schedules.length,
     },
     { id: 'voice', label: '唤醒与音色', icon: <Mic className="w-4 h-4" /> },
     {
@@ -193,11 +201,16 @@ export const App: React.FC = () => {
         {tab === 'workers' && (
           <WorkersPanel
             tasks={backend.tasks}
+            pipelines={backend.pipelines}
             defaultAdapter={backend.config?.workers.default_adapter || 'claude_code'}
             defaultWorkspace={backend.config?.workers.default_workspace || ''}
             onCreateTask={backend.createTask}
             onCancelTask={backend.cancelTask}
             onDeleteTask={backend.deleteTask}
+            onApproveTask={backend.approveTask}
+            onRejectTask={backend.rejectTask}
+            onFollowupTask={backend.followupTask}
+            onCreatePipeline={backend.createPipeline}
             onOpenArtifact={backend.openArtifact}
             onRevealArtifact={backend.revealArtifact}
           />
@@ -210,6 +223,18 @@ export const App: React.FC = () => {
             onReveal={backend.revealArtifact}
             onPreview={backend.previewArtifact}
             onDelete={backend.deleteArtifact}
+          />
+        )}
+
+        {tab === 'automation' && (
+          <AutomationPanel
+            schedules={backend.schedules}
+            defaultAdapter={backend.config?.workers.default_adapter || 'claude_code'}
+            defaultWorkspace={backend.config?.workers.default_workspace || ''}
+            onCreate={backend.createSchedule}
+            onToggle={backend.toggleSchedule}
+            onRunNow={backend.runScheduleNow}
+            onDelete={backend.deleteSchedule}
           />
         )}
 
@@ -242,9 +267,13 @@ export const App: React.FC = () => {
         {tab === 'settings' && backend.config && (
           <SettingsPanel
             config={backend.config}
+            mcpServers={backend.mcpServers}
             onSaveConfig={backend.saveConfig}
             onTestOrchestrator={backend.testOrchestrator}
             onTestWorker={backend.testWorker}
+            onAddMcpServer={backend.addMcpServer}
+            onRefreshMcpServer={backend.refreshMcpServer}
+            onDeleteMcpServer={backend.deleteMcpServer}
           />
         )}
       </main>

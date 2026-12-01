@@ -22,6 +22,7 @@ class VoiceState(str, Enum):
 
 class WorkerStatus(str, Enum):
     QUEUED = "queued"
+    WAITING_APPROVAL = "waiting_approval"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
@@ -101,6 +102,7 @@ class WorkersConfig(BaseModel):
     default_adapter: str = "claude_code"
     default_workspace: str = ""
     max_concurrent: int = 3
+    require_high_risk_approval: bool = True
     adapters: Dict[str, WorkerAdapterConfig] = Field(
         default_factory=lambda: {
             "claude_code": WorkerAdapterConfig(
@@ -138,6 +140,22 @@ class MemoryConfig(BaseModel):
     max_recall_items: int = 6
 
 
+class McpServerConfig(BaseModel):
+    id: str
+    name: str
+    transport: str = "stdio"  # stdio | http
+    command: str = ""
+    args: List[str] = Field(default_factory=list)
+    env: Dict[str, str] = Field(default_factory=dict)
+    url: str = ""
+    headers: Dict[str, str] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class McpConfig(BaseModel):
+    servers: List[McpServerConfig] = Field(default_factory=list)
+
+
 class AppConfig(BaseModel):
     wake: WakeConfig = Field(default_factory=WakeConfig)
     asr: AsrConfig = Field(default_factory=AsrConfig)
@@ -145,6 +163,7 @@ class AppConfig(BaseModel):
     orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
     workers: WorkersConfig = Field(default_factory=WorkersConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    mcp: McpConfig = Field(default_factory=McpConfig)
 
 
 class TaskArtifact(BaseModel):
@@ -180,6 +199,9 @@ class WorkerTask(BaseModel):
     total_tokens: int = 0
     cost_usd: float = 0.0
     artifacts: List[TaskArtifact] = Field(default_factory=list)
+    parent_task_id: Optional[str] = None
+    pipeline_id: Optional[str] = None
+    approval_reason: str = ""
 
 
 class CreateTaskRequest(BaseModel):
@@ -187,6 +209,63 @@ class CreateTaskRequest(BaseModel):
     instruction: str
     adapter: Optional[str] = None
     workspace: Optional[str] = None
+    parent_task_id: Optional[str] = None
+
+
+class FollowUpTaskRequest(BaseModel):
+    instruction: str
+
+
+class PipelineStepSpec(BaseModel):
+    title: str
+    instruction: str
+    adapter: Optional[str] = None
+    workspace: Optional[str] = None
+
+
+class CreatePipelineRequest(BaseModel):
+    name: str
+    steps: List[PipelineStepSpec]
+    workspace: Optional[str] = None
+
+
+class TaskPipeline(BaseModel):
+    id: str
+    name: str
+    status: str = "running"  # running | completed | failed | cancelled
+    current_step_index: int = 0
+    total_steps: int = 0
+    steps: List[PipelineStepSpec] = Field(default_factory=list)
+    task_ids: List[str] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+    finished_at: Optional[str] = None
+
+
+class ScheduleItem(BaseModel):
+    id: str
+    name: str
+    schedule_type: str = "interval"  # interval | daily
+    interval_minutes: int = 60
+    daily_time: str = "09:00"  # HH:MM
+    action_type: str = "dispatch_worker"  # dispatch_worker | orchestrator_prompt
+    adapter: str = "claude_code"
+    workspace: str = ""
+    prompt: str
+    enabled: bool = True
+    last_run_at: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class CreateScheduleRequest(BaseModel):
+    name: str
+    schedule_type: str = "interval"
+    interval_minutes: int = 60
+    daily_time: str = "09:00"
+    action_type: str = "dispatch_worker"
+    adapter: str = "claude_code"
+    workspace: str = ""
+    prompt: str
+    enabled: bool = True
 
 
 class ConversationSession(BaseModel):

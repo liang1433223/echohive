@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, Loader2, PlugZap, Save, Settings, Sparkles, XCircle } from 'lucide-react'
-import { AppConfig } from '../types'
+import { CheckCircle2, Loader2, PlugZap, Plus, RefreshCw, Save, Settings, Sparkles, Trash2, XCircle } from 'lucide-react'
+import { AppConfig, McpServerStatus } from '../types'
 
 interface TestResult {
   ok: boolean
@@ -12,6 +12,7 @@ interface TestResult {
 
 interface Props {
   config: AppConfig
+  mcpServers: McpServerStatus[]
   onSaveConfig: (next: AppConfig) => Promise<unknown>
   onTestOrchestrator: (payload: {
     provider: string
@@ -26,6 +27,16 @@ interface Props {
     api_key?: string
     model?: string
   }) => Promise<TestResult>
+  onAddMcpServer: (payload: {
+    id: string
+    name: string
+    transport: 'stdio' | 'http'
+    command?: string
+    args?: string[]
+    url?: string
+  }) => Promise<unknown>
+  onRefreshMcpServer: (id: string) => Promise<unknown>
+  onDeleteMcpServer: (id: string) => Promise<unknown>
 }
 
 interface ProviderPreset {
@@ -150,9 +161,13 @@ const PROVIDER_PRESETS: ProviderPreset[] = [
 
 export const SettingsPanel: React.FC<Props> = ({
   config,
+  mcpServers,
   onSaveConfig,
   onTestOrchestrator,
   onTestWorker,
+  onAddMcpServer,
+  onRefreshMcpServer,
+  onDeleteMcpServer,
 }) => {
   const [draft, setDraft] = useState<AppConfig>(config)
   const [savedNotice, setSavedNotice] = useState(false)
@@ -160,6 +175,35 @@ export const SettingsPanel: React.FC<Props> = ({
   const [orchResult, setOrchResult] = useState<TestResult | null>(null)
   const [testingWorker, setTestingWorker] = useState<Record<string, boolean>>({})
   const [workerResults, setWorkerResults] = useState<Record<string, TestResult>>({})
+  const [mcpName, setMcpName] = useState('')
+  const [mcpTransport, setMcpTransport] = useState<'stdio' | 'http'>('stdio')
+  const [mcpCommand, setMcpCommand] = useState('')
+  const [mcpArgs, setMcpArgs] = useState('')
+  const [mcpUrl, setMcpUrl] = useState('')
+  const [addingMcp, setAddingMcp] = useState(false)
+
+  const handleAddMcp = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!mcpName.trim()) return
+    setAddingMcp(true)
+    try {
+      const id = mcpName.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-') || `mcp-${Date.now()}`
+      await onAddMcpServer({
+        id,
+        name: mcpName.trim(),
+        transport: mcpTransport,
+        command: mcpCommand.trim(),
+        args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : [],
+        url: mcpUrl.trim(),
+      })
+      setMcpName('')
+      setMcpCommand('')
+      setMcpArgs('')
+      setMcpUrl('')
+    } finally {
+      setAddingMcp(false)
+    }
+  }
 
   useEffect(() => {
     setDraft(config)
@@ -591,6 +635,131 @@ export const SettingsPanel: React.FC<Props> = ({
             )
           })}
         </div>
+
+        <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-2">
+          <input
+            type="checkbox"
+            checked={draft.workers.require_high_risk_approval ?? true}
+            onChange={(e) =>
+              setDraft({
+                ...draft,
+                workers: {
+                  ...draft.workers,
+                  require_high_risk_approval: e.target.checked,
+                },
+              })
+            }
+            className="accent-amber-500"
+          />
+          高风险操作人工审批保护（检测到删文件/强推等指令时自动暂停等待批准）
+        </label>
+      </section>
+
+      {/* MCP Servers Section */}
+      <section className="rounded-2xl bg-surface-900/70 border border-slate-800 p-5 space-y-3.5">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold text-violet-300 uppercase tracking-wider">
+            MCP (Model Context Protocol) 工具扩展
+          </h3>
+          <span className="text-[11px] text-slate-400">
+            挂载后主智能体自动获得外部 MCP 工具能力（共 {mcpServers.length} 个服务）
+          </span>
+        </div>
+
+        <form onSubmit={handleAddMcp} className="grid grid-cols-12 gap-2">
+          <input
+            value={mcpName}
+            onChange={(e) => setMcpName(e.target.value)}
+            placeholder="服务名称 (如 filesystem)"
+            className="col-span-3 bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100"
+          />
+          <select
+            value={mcpTransport}
+            onChange={(e) => setMcpTransport(e.target.value as 'stdio' | 'http')}
+            className="col-span-2 bg-surface-950 border border-slate-700/80 rounded-lg px-2 py-2 text-xs text-slate-100"
+          >
+            <option value="stdio">stdio 命令</option>
+            <option value="http">HTTP JSON-RPC</option>
+          </select>
+          {mcpTransport === 'stdio' ? (
+            <>
+              <input
+                value={mcpCommand}
+                onChange={(e) => setMcpCommand(e.target.value)}
+                placeholder="启动命令 (如 npx)"
+                className="col-span-2 bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono"
+              />
+              <input
+                value={mcpArgs}
+                onChange={(e) => setMcpArgs(e.target.value)}
+                placeholder="参数 (空格分隔，如 -y @modelcontextprotocol/server-filesystem .)"
+                className="col-span-3 bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono"
+              />
+            </>
+          ) : (
+            <input
+              value={mcpUrl}
+              onChange={(e) => setMcpUrl(e.target.value)}
+              placeholder="HTTP MCP Endpoint URL (如 http://127.0.0.1:8000/mcp)"
+              className="col-span-5 bg-surface-950 border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono"
+            />
+          )}
+          <button
+            type="submit"
+            disabled={addingMcp || !mcpName.trim()}
+            className="col-span-2 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium flex items-center justify-center gap-1"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            添加 MCP
+          </button>
+        </form>
+
+        {mcpServers.length > 0 && (
+          <div className="space-y-2">
+            {mcpServers.map((s) => (
+              <div
+                key={s.id}
+                className="p-3 rounded-xl bg-surface-950/70 border border-slate-800 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-100">{s.name}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                      {s.transport}
+                    </span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300">
+                      {s.tool_count} 个工具
+                    </span>
+                  </div>
+                  {s.error && <p className="text-[11px] text-rose-400 mt-0.5 truncate">{s.error}</p>}
+                  {s.tools.length > 0 && (
+                    <p className="text-[10px] text-slate-400 mt-0.5 truncate">
+                      已加载工具: {s.tools.map((t) => t.name).join(', ')}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onRefreshMcpServer(s.id)}
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                    title="刷新工具列表"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteMcpServer(s.id)}
+                    className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-slate-800"
+                    title="删除"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   )

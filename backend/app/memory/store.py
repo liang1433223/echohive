@@ -9,7 +9,16 @@ from threading import RLock
 from typing import List, Optional, Set
 
 from ..config import DB_PATH
-from ..models import ChatMessage, ConversationSession, MemoryItem, TaskArtifact, WorkerStatus, WorkerTask, utc_now_iso
+from ..models import (
+    ChatMessage,
+    ConversationSession,
+    MemoryItem,
+    ScheduleItem,
+    TaskArtifact,
+    WorkerStatus,
+    WorkerTask,
+    utc_now_iso,
+)
 
 
 def _extract_tokens(text: str) -> Set[str]:
@@ -119,6 +128,21 @@ class MemoryStore:
                     total_tokens INTEGER NOT NULL DEFAULT 0,
                     cost_usd REAL NOT NULL DEFAULT 0.0,
                     artifacts_json TEXT NOT NULL DEFAULT '[]'
+                );
+
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    schedule_type TEXT NOT NULL DEFAULT 'interval',
+                    interval_minutes INTEGER NOT NULL DEFAULT 60,
+                    daily_time TEXT NOT NULL DEFAULT '09:00',
+                    action_type TEXT NOT NULL DEFAULT 'dispatch_worker',
+                    adapter TEXT NOT NULL DEFAULT 'claude_code',
+                    workspace TEXT NOT NULL DEFAULT '',
+                    prompt TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_at TEXT,
+                    created_at TEXT NOT NULL
                 );
                 """
             )
@@ -657,4 +681,63 @@ class MemoryStore:
     def delete_saved_task(self, task_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM worker_tasks WHERE id = ?", (task_id,))
+            return cur.rowcount > 0
+
+    # --- Schedules (Cron / Interval Automation) ---
+    def save_schedule(self, item: ScheduleItem) -> ScheduleItem:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO schedules (
+                    id, name, schedule_type, interval_minutes, daily_time,
+                    action_type, adapter, workspace, prompt, enabled, last_run_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item.id,
+                    item.name,
+                    item.schedule_type,
+                    max(1, int(item.interval_minutes or 60)),
+                    item.daily_time,
+                    item.action_type,
+                    item.adapter,
+                    item.workspace,
+                    item.prompt,
+                    1 if item.enabled else 0,
+                    item.last_run_at,
+                    item.created_at,
+                ),
+            )
+        return item
+
+    def list_schedules(self) -> List[ScheduleItem]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
+        return [
+            ScheduleItem(
+                id=r["id"],
+                name=r["name"],
+                schedule_type=r["schedule_type"],
+                interval_minutes=int(r["interval_minutes"]),
+                daily_time=r["daily_time"],
+                action_type=r["action_type"],
+                adapter=r["adapter"],
+                workspace=r["workspace"],
+                prompt=r["prompt"],
+                enabled=bool(r["enabled"]),
+                last_run_at=r["last_run_at"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def get_schedule(self, schedule_id: str) -> Optional[ScheduleItem]:
+        for s in self.list_schedules():
+            if s.id == schedule_id:
+                return s
+        return None
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
             return cur.rowcount > 0

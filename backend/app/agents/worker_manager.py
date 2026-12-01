@@ -8,12 +8,40 @@ from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
 
 from ..config import ConfigManager
-from ..models import TaskArtifact, WorkerAdapterConfig, WorkerStatus, WorkerTask, utc_now_iso
+from ..models import (
+    PipelineStepSpec,
+    TaskArtifact,
+    TaskPipeline,
+    WorkerAdapterConfig,
+    WorkerStatus,
+    WorkerTask,
+    utc_now_iso,
+)
 from .adapters.base import WorkerAdapter
 from .adapters.cli_adapters import ClaudeCodeAdapter, CodexCliAdapter, GeminiCliAdapter
 from .adapters.custom_adapters import CustomCliAdapter, HttpAgentAdapter
 
 logger = logging.getLogger(__name__)
+
+HIGH_RISK_PATTERNS = [
+    ("rm -rf", "包含强制递归删除命令 rm -rf"),
+    ("remove-item", "包含文件删除命令 Remove-Item"),
+    ("del /f", "包含强制删除命令 del /f"),
+    ("drop table", "包含数据库删表操作 DROP TABLE"),
+    ("git push --force", "包含强制覆盖远程分支 git push --force"),
+    ("git reset --hard", "包含丢弃本地改动的 git reset --hard"),
+    ("删除文件", "指令涉及删除文件"),
+    ("清空目录", "指令涉及清空目录"),
+    ("格式化", "指令涉及格式化操作"),
+]
+
+
+def detect_high_risk_reason(instruction: str) -> str:
+    low = instruction.lower()
+    for pat, reason in HIGH_RISK_PATTERNS:
+        if pat in low:
+            return reason
+    return ""
 
 SKIP_DIRS = {
     ".git",
@@ -122,8 +150,11 @@ class WorkerManager:
         self.on_task_finished = on_task_finished
         self.memory_store = memory_store
         self._tasks: Dict[str, WorkerTask] = {}
+        self._pipelines: Dict[str, TaskPipeline] = {}
         self._runners: Dict[str, asyncio.Task] = {}
         self._cancel_events: Dict[str, asyncio.Event] = {}
+        self._approval_events: Dict[str, asyncio.Event] = {}
+        self._approval_decisions: Dict[str, bool] = {}
         self._semaphore = asyncio.Semaphore(max(1, config_manager.get().workers.max_concurrent))
         self._adapters: Dict[str, WorkerAdapter] = {
             "claude_code": ClaudeCodeAdapter(),
@@ -165,11 +196,18 @@ class WorkerManager:
     def list_tasks(self) -> List[WorkerTask]:
         return sorted(self._tasks.values(), key=lambda t: t.created_at, reverse=True)
 
+    def list_pipelines(self) -> List[TaskPipeline]:
+        return sorted(self._pipelines.values(), key=lambda p: p.created_at, reverse=True)
+
     def get_task(self, task_id: str) -> Optional[WorkerTask]:
         return self._tasks.get(task_id)
 
     def active_count(self) -> int:
-        return sum(1 for t in self._tasks.values() if t.status in (WorkerStatus.QUEUED, WorkerStatus.RUNNING))
+        return sum(
+            1
+            for t in self._tasks.values()
+            if t.status in (WorkerStatus.QUEUED, WorkerStatus.WAITING_APPROVAL, WorkerStatus.RUNNING)
+        )
 
     def get_status_summary(self, limit: int = 8) -> str:
         tasks = self.list_tasks()[:limit]
@@ -188,6 +226,9 @@ class WorkerManager:
         instruction: str,
         adapter: Optional[str] = None,
         workspace: Optional[str] = None,
+        parent_task_id: Optional[str] = None,
+        pipeline_id: Optional[str] = None,
+        skip_approval: bool = False,
     ) -> WorkerTask:
         cfg = self.config_manager.get()
         chosen_adapter = (adapter or cfg.workers.default_adapter or "claude_code").strip()
@@ -196,36 +237,177 @@ class WorkerManager:
 
         chosen_workspace = (workspace or cfg.workers.default_workspace or "").strip()
         task_id = f"task-{uuid.uuid4().hex[:8]}"
+
+        risk_reason = ""
+        if cfg.workers.require_high_risk_approval and not skip_approval:
+            risk_reason = detect_high_risk_reason(instruction)
+
         task = WorkerTask(
             id=task_id,
             title=title.strip() or instruction.strip()[:30],
             instruction=instruction.strip(),
             adapter=chosen_adapter,
             workspace=chosen_workspace,
-            status=WorkerStatus.QUEUED,
-            progress_summary="已入队，等待工作智能体接手...",
+            status=WorkerStatus.WAITING_APPROVAL if risk_reason else WorkerStatus.QUEUED,
+            progress_summary=(
+                f"等待人工审批（{risk_reason}）" if risk_reason else "已入队，等待工作智能体接手..."
+            ),
+            parent_task_id=parent_task_id,
+            pipeline_id=pipeline_id,
+            approval_reason=risk_reason,
         )
         self._tasks[task_id] = task
         self._persist(task)
         cancel_event = asyncio.Event()
         self._cancel_events[task_id] = cancel_event
 
+        if risk_reason:
+            self._approval_events[task_id] = asyncio.Event()
+
         await self.on_event("worker_created", task.model_dump())
+        if risk_reason:
+            await self.on_event(
+                "worker_approval_needed",
+                {"task_id": task.id, "title": task.title, "reason": risk_reason, "adapter": task.adapter},
+            )
 
         runner = asyncio.create_task(self._execute_task(task, cancel_event), name=f"worker-{task_id}")
         self._runners[task_id] = runner
         return task
 
+    async def approve_task(self, task_id: str) -> Optional[WorkerTask]:
+        task = self._tasks.get(task_id)
+        if not task or task.status != WorkerStatus.WAITING_APPROVAL:
+            return task
+        self._approval_decisions[task_id] = True
+        ev = self._approval_events.get(task_id)
+        if ev:
+            ev.set()
+        task.status = WorkerStatus.QUEUED
+        task.progress_summary = "人工已批准，即将开始执行..."
+        self._persist(task)
+        await self.on_event("worker_updated", task.model_dump())
+        return task
+
+    async def reject_task(self, task_id: str) -> Optional[WorkerTask]:
+        task = self._tasks.get(task_id)
+        if not task or task.status != WorkerStatus.WAITING_APPROVAL:
+            return task
+        self._approval_decisions[task_id] = False
+        ev = self._approval_events.get(task_id)
+        if ev:
+            ev.set()
+        task.status = WorkerStatus.CANCELLED
+        task.finished_at = utc_now_iso()
+        task.progress_summary = "人工审批已拒绝，任务未执行"
+        self._persist(task)
+        await self.on_event("worker_updated", task.model_dump())
+        return task
+
+    async def followup_task(self, parent_task_id: str, instruction: str) -> WorkerTask:
+        parent = self._tasks.get(parent_task_id)
+        if not parent:
+            raise ValueError(f"未找到父任务: {parent_task_id}")
+        art_list = ", ".join(a.path for a in parent.artifacts[:8]) if parent.artifacts else "无"
+        enriched = (
+            f"【基于任务 {parent.id}（{parent.title}）的追加修改指令】\n"
+            f"原任务指令：{parent.instruction}\n"
+            f"原任务结果摘要：{parent.result[:800] or '(无)'}\n"
+            f"原任务产物路径：{art_list}\n\n"
+            f"本次追加要求：\n{instruction.strip()}"
+        )
+        return await self.dispatch_task(
+            title=f"追加: {parent.title[:18]}",
+            instruction=enriched,
+            adapter=parent.adapter,
+            workspace=parent.workspace,
+            parent_task_id=parent.id,
+        )
+
+    async def dispatch_pipeline(
+        self,
+        name: str,
+        steps: List[PipelineStepSpec],
+        workspace: Optional[str] = None,
+    ) -> TaskPipeline:
+        if not steps:
+            raise ValueError("流水线至少需要 1 个步骤")
+        pid = f"pipe-{uuid.uuid4().hex[:8]}"
+        pipe = TaskPipeline(
+            id=pid,
+            name=name.strip() or "多智能体接力流水线",
+            status="running",
+            current_step_index=0,
+            total_steps=len(steps),
+            steps=steps,
+        )
+        self._pipelines[pid] = pipe
+        await self.on_event("pipeline_updated", pipe.model_dump())
+        asyncio.create_task(self._run_pipeline(pipe, workspace), name=f"pipeline-{pid}")
+        return pipe
+
+    async def _run_pipeline(self, pipe: TaskPipeline, workspace: Optional[str]) -> None:
+        prev_context = ""
+        try:
+            for idx, step in enumerate(pipe.steps):
+                pipe.current_step_index = idx
+                await self.on_event("pipeline_updated", pipe.model_dump())
+
+                full_instruction = step.instruction
+                if prev_context:
+                    full_instruction = f"{prev_context}\n\n【当前步骤（第 {idx + 1}/{len(pipe.steps)} 步）指令】\n{step.instruction}"
+
+                task = await self.dispatch_task(
+                    title=f"[{pipe.name} {idx + 1}/{len(pipe.steps)}] {step.title}",
+                    instruction=full_instruction,
+                    adapter=step.adapter,
+                    workspace=step.workspace or workspace,
+                    pipeline_id=pipe.id,
+                )
+                pipe.task_ids.append(task.id)
+                await self.on_event("pipeline_updated", pipe.model_dump())
+
+                runner = self._runners.get(task.id)
+                if runner:
+                    await runner
+
+                done = self._tasks.get(task.id)
+                if not done or done.status != WorkerStatus.COMPLETED:
+                    pipe.status = "cancelled" if (done and done.status == WorkerStatus.CANCELLED) else "failed"
+                    pipe.finished_at = utc_now_iso()
+                    await self.on_event("pipeline_updated", pipe.model_dump())
+                    return
+
+                arts = ", ".join(f"{a.name} ({a.path})" for a in done.artifacts[:8]) or "无"
+                prev_context = (
+                    f"【上一步骤「{step.title}」({done.adapter}) 已完成】\n"
+                    f"输出摘要：{done.result[:1500]}\n"
+                    f"产出文件：{arts}"
+                )
+
+            pipe.status = "completed"
+            pipe.finished_at = utc_now_iso()
+            await self.on_event("pipeline_updated", pipe.model_dump())
+        except Exception:
+            logger.exception("Pipeline %s failed", pipe.id)
+            pipe.status = "failed"
+            pipe.finished_at = utc_now_iso()
+            await self.on_event("pipeline_updated", pipe.model_dump())
+
     async def cancel_task(self, task_id: str) -> Optional[WorkerTask]:
         task = self._tasks.get(task_id)
         if not task:
             return None
-        if task.status not in (WorkerStatus.QUEUED, WorkerStatus.RUNNING):
+        if task.status not in (WorkerStatus.QUEUED, WorkerStatus.WAITING_APPROVAL, WorkerStatus.RUNNING):
             return task
 
         ev = self._cancel_events.get(task_id)
         if ev:
             ev.set()
+        ap_ev = self._approval_events.get(task_id)
+        if ap_ev:
+            self._approval_decisions[task_id] = False
+            ap_ev.set()
         task.status = WorkerStatus.CANCELLED
         task.finished_at = utc_now_iso()
         task.progress_summary = "已被用户取消"
@@ -237,6 +419,13 @@ class WorkerManager:
         cfg = self.config_manager.get()
         adapter_impl = self._adapters[task.adapter]
         adapter_cfg = cfg.workers.adapters.get(task.adapter, WorkerAdapterConfig())
+
+        if task.status == WorkerStatus.WAITING_APPROVAL:
+            ap_ev = self._approval_events.get(task.id)
+            if ap_ev:
+                await ap_ev.wait()
+            if cancel_event.is_set() or not self._approval_decisions.get(task.id, False):
+                return
 
         async with self._semaphore:
             if cancel_event.is_set():

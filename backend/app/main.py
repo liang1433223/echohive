@@ -18,17 +18,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .agents.adapters.cli_adapters import _resolve_executable
-
 from .agents.orchestrator import OrchestratorAgent
 from .agents.worker_manager import WorkerManager
 from .config import ConfigManager
+from .mcp.client import McpManager
 from .memory.store import MemoryStore
 from .models import (
     AppConfig,
     ChatRequest,
     CreateMemoryRequest,
+    CreatePipelineRequest,
+    CreateScheduleRequest,
     CreateTaskRequest,
+    FollowUpTaskRequest,
+    McpServerConfig,
     ModelArtifactStatus,
+    ScheduleItem,
     SpeakRequest,
     VoiceState,
     WorkerStatus,
@@ -36,6 +41,7 @@ from .models import (
     WsEvent,
 )
 from .models_manager import ModelManager
+from .scheduler import AutomationScheduler
 from .voice.pipeline import VoicePipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -70,6 +76,7 @@ class ConnectionHub:
 config_manager = ConfigManager()
 model_manager = ModelManager()
 memory_store = MemoryStore()
+mcp_manager = McpManager(config_manager=config_manager)
 hub = ConnectionHub()
 active_conversation_id: str = memory_store.ensure_conversation()
 
@@ -119,6 +126,31 @@ async def _on_worker_finished(task: WorkerTask) -> None:
         asyncio.create_task(voice_pipeline.speak_async(notice))
 
 
+async def _on_schedule_trigger(item: ScheduleItem) -> None:
+    if item.action_type == "orchestrator_prompt":
+        user_msg, assistant_msg = await orchestrator.handle_user_message(
+            f"[定时巡检: {item.name}] {item.prompt}",
+            source="worker_event",
+            conversation_id=active_conversation_id,
+        )
+        await hub.broadcast("chat_message", user_msg.model_dump())
+        await hub.broadcast("chat_message", assistant_msg.model_dump())
+        await hub.broadcast("conversations_updated", {"active_id": active_conversation_id})
+        cfg = config_manager.get()
+        if cfg.orchestrator.auto_announce_worker_events and cfg.tts.auto_speak:
+            asyncio.create_task(voice_pipeline.speak_async(assistant_msg.content))
+    else:
+        await worker_manager.dispatch_task(
+            title=f"[定时] {item.name}",
+            instruction=item.prompt,
+            adapter=item.adapter,
+            workspace=item.workspace or None,
+        )
+    await hub.broadcast("schedules_updated", {})
+
+
+scheduler = AutomationScheduler(memory_store=memory_store, on_trigger=_on_schedule_trigger)
+
 worker_manager = WorkerManager(
     config_manager=config_manager,
     on_event=hub.broadcast,
@@ -129,6 +161,8 @@ orchestrator = OrchestratorAgent(
     config_manager=config_manager,
     memory_store=memory_store,
     worker_manager=worker_manager,
+    mcp_manager=mcp_manager,
+    scheduler=scheduler,
 )
 
 
@@ -173,7 +207,10 @@ voice_pipeline = VoicePipeline(
 async def lifespan(app: FastAPI):
     loop = asyncio.get_running_loop()
     voice_pipeline.start(loop)
+    scheduler.start()
+    asyncio.create_task(mcp_manager.refresh_all())
     yield
+    scheduler.stop()
     voice_pipeline.stop()
 
 
@@ -527,6 +564,125 @@ async def delete_task(task_id: str):
     ok = worker_manager.delete_task(task_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Task not found")
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{task_id}/approve")
+async def approve_task(task_id: str):
+    task = await worker_manager.approve_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task.model_dump()
+
+
+@app.post("/api/tasks/{task_id}/reject")
+async def reject_task(task_id: str):
+    task = await worker_manager.reject_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task.model_dump()
+
+
+@app.post("/api/tasks/{task_id}/followup")
+async def followup_task(task_id: str, req: FollowUpTaskRequest):
+    if not req.instruction.strip():
+        raise HTTPException(status_code=400, detail="追加指令不能为空")
+    try:
+        task = await worker_manager.followup_task(task_id, req.instruction)
+        return task.model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+# --- Pipelines (多步骤接力流水线) ---
+@app.get("/api/pipelines")
+async def list_pipelines():
+    return [p.model_dump() for p in worker_manager.list_pipelines()]
+
+
+@app.post("/api/pipelines")
+async def create_pipeline(req: CreatePipelineRequest):
+    try:
+        pipe = await worker_manager.dispatch_pipeline(
+            name=req.name,
+            steps=req.steps,
+            workspace=req.workspace,
+        )
+        return pipe.model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- MCP Tools ---
+@app.get("/api/mcp/servers")
+async def list_mcp_servers():
+    return mcp_manager.get_server_status()
+
+
+@app.post("/api/mcp/servers")
+async def add_mcp_server(srv: McpServerConfig):
+    cfg = config_manager.get()
+    cfg.mcp.servers = [s for s in cfg.mcp.servers if s.id != srv.id] + [srv]
+    config_manager.update(cfg)
+    status = await mcp_manager.refresh_server(srv.id)
+    return status
+
+
+@app.post("/api/mcp/servers/{server_id}/refresh")
+async def refresh_mcp_server(server_id: str):
+    try:
+        return await mcp_manager.refresh_server(server_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.delete("/api/mcp/servers/{server_id}")
+async def delete_mcp_server(server_id: str):
+    cfg = config_manager.get()
+    cfg.mcp.servers = [s for s in cfg.mcp.servers if s.id != server_id]
+    config_manager.update(cfg)
+    return {"ok": True}
+
+
+# --- Schedules (定时巡检自动化) ---
+@app.get("/api/schedules")
+async def list_schedules():
+    return [s.model_dump() for s in memory_store.list_schedules()]
+
+
+@app.post("/api/schedules")
+async def create_schedule(req: CreateScheduleRequest):
+    if not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="定时任务指令不能为空")
+    item = scheduler.create(req)
+    await hub.broadcast("schedules_updated", {})
+    return item.model_dump()
+
+
+@app.post("/api/schedules/{schedule_id}/toggle")
+async def toggle_schedule(schedule_id: str):
+    item = scheduler.toggle(schedule_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    await hub.broadcast("schedules_updated", {})
+    return item.model_dump()
+
+
+@app.post("/api/schedules/{schedule_id}/run-now")
+async def run_schedule_now(schedule_id: str):
+    item = await scheduler.run_now(schedule_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    await hub.broadcast("schedules_updated", {})
+    return item.model_dump()
+
+
+@app.delete("/api/schedules/{schedule_id}")
+async def delete_schedule(schedule_id: str):
+    ok = memory_store.delete_schedule(schedule_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    await hub.broadcast("schedules_updated", {})
     return {"ok": True}
 
 

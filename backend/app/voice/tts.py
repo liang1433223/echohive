@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import sys
 import threading
@@ -12,6 +13,29 @@ from ..models import TtsConfig, VoiceProfile
 from ..models_manager import ModelManager
 
 logger = logging.getLogger(__name__)
+
+
+def split_sentences_for_streaming(text: str) -> List[str]:
+    """Split long replies into natural short sentences for low-latency streaming TTS playback."""
+    clean = re.sub(r"[#*`]+", "", text).strip()
+    if not clean:
+        return []
+    parts = re.split(r"(?<=[。！？；!?.\n])", clean)
+    merged: List[str] = []
+    buf = ""
+    for p in parts:
+        seg = p.strip()
+        if not seg:
+            continue
+        if len(buf) + len(seg) <= 18:
+            buf = f"{buf}{seg}"
+        else:
+            if buf:
+                merged.append(buf)
+            buf = seg
+    if buf:
+        merged.append(buf)
+    return merged or [clean]
 
 # Curated multi-speaker presets for Sherpa-ONNX vits-icefall-zh-aishell3 (174 speakers)
 AISHELL3_PRESETS: List[VoiceProfile] = [
@@ -193,16 +217,20 @@ class OfflineTtsEngine:
 
         with self._lock:
             self._stop_event.clear()
-            if voice_id.startswith("sherpa:aishell3:") and self._sherpa_ready and self._sherpa_tts is not None:
-                try:
-                    sid = int(voice_id.split(":")[-1])
-                except ValueError:
-                    sid = 0
-                self._speak_sherpa(clean, sid, speed, tts_cfg.volume)
-            elif sys.platform == "darwin":
-                self._speak_macos(clean, voice_id, speed)
-            else:
-                self._speak_sapi(clean, voice_id, speed, tts_cfg.volume)
+            sentences = split_sentences_for_streaming(clean)
+            for sent in sentences:
+                if self._stop_event.is_set():
+                    break
+                if voice_id.startswith("sherpa:aishell3:") and self._sherpa_ready and self._sherpa_tts is not None:
+                    try:
+                        sid = int(voice_id.split(":")[-1])
+                    except ValueError:
+                        sid = 0
+                    self._speak_sherpa(sent, sid, speed, tts_cfg.volume)
+                elif sys.platform == "darwin":
+                    self._speak_macos(sent, voice_id, speed)
+                else:
+                    self._speak_sapi(sent, voice_id, speed, tts_cfg.volume)
 
     def _speak_macos(self, text: str, voice_id: str, speed: float) -> None:
         try:

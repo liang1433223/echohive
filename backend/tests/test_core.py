@@ -266,3 +266,65 @@ async def test_orchestrator_does_not_auto_dispatch_without_confirmation(tmp_path
     _, reply = await orch.handle_user_message("帮我写一个鹈鹕骑单车网页", source="text")
     assert len(wm.list_tasks()) == 0
     assert "确认" in reply.content
+
+
+@pytest.mark.asyncio
+async def test_pipeline_hitl_approval_scheduler_and_streaming_tts(tmp_path: Path):
+    from app.models import CreateScheduleRequest, PipelineStepSpec
+    from app.scheduler import AutomationScheduler
+    from app.voice.tts import split_sentences_for_streaming
+
+    # 1. Streaming TTS sentence splitting
+    sents = split_sentences_for_streaming("你好，我是灵犀！后台任务已经完成了。你可以去工作产物页面查看详情。")
+    assert len(sents) >= 2
+
+    # 2. High-risk HITL approval gate
+    cfg_mgr = ConfigManager(path=tmp_path / "config.json")
+    mem_store = MemoryStore(db_path=tmp_path / "adv.db")
+
+    async def on_event(etype, payload):
+        pass
+
+    wm = WorkerManager(config_manager=cfg_mgr, on_event=on_event, memory_store=mem_store)
+    risky = await wm.dispatch_task(
+        title="高危测试",
+        instruction="Remove-Item -Path 'dummy.txt' -ErrorAction SilentlyContinue",
+        adapter="custom_cli",
+        workspace=str(tmp_path),
+    )
+    assert risky.status == WorkerStatus.WAITING_APPROVAL
+    rejected = await wm.reject_task(risky.id)
+    assert rejected is not None and rejected.status == WorkerStatus.CANCELLED
+
+    # 3. Multi-step pipeline handoff
+    pipe = await wm.dispatch_pipeline(
+        name="双步接力测试",
+        steps=[
+            PipelineStepSpec(title="步骤1", instruction="Write-Output 'STEP1_OK'", adapter="custom_cli"),
+            PipelineStepSpec(title="步骤2", instruction="Write-Output 'STEP2_OK'", adapter="custom_cli"),
+        ],
+        workspace=str(tmp_path),
+    )
+    for _ in range(40):
+        if pipe.status in ("completed", "failed", "cancelled"):
+            break
+        await asyncio.sleep(0.15)
+    assert pipe.status == "completed"
+    assert len(pipe.task_ids) == 2
+
+    # 4. Persistent schedule creation & toggle
+    async def on_trigger(item):
+        pass
+
+    sched = AutomationScheduler(memory_store=mem_store, on_trigger=on_trigger)
+    item = sched.create(
+        CreateScheduleRequest(name="晨间巡检", schedule_type="daily", daily_time="09:00", prompt="检查状态")
+    )
+    assert len(mem_store.list_schedules()) == 1
+    toggled = sched.toggle(item.id)
+    assert toggled is not None and toggled.enabled is False
+
+    # 5. Auto memory extraction
+    orch = OrchestratorAgent(config_manager=cfg_mgr, memory_store=mem_store, worker_manager=wm)
+    await orch.handle_user_message("我平时喜欢用深色极简风格的界面设计", source="text")
+    assert any("深色极简风格" in m.content for m in mem_store.list_memories())

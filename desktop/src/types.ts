@@ -7,7 +7,13 @@ export type VoiceState =
   | 'thinking'
   | 'speaking'
 
-export type WorkerStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+export type WorkerStatus =
+  | 'queued'
+  | 'waiting_approval'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
 
 export interface WakeWordEntry {
   id: string
@@ -56,6 +62,7 @@ export interface AppConfig {
     default_adapter: string
     default_workspace: string
     max_concurrent: number
+    require_high_risk_approval?: boolean
     adapters: Record<
       string,
       {
@@ -127,6 +134,56 @@ export interface WorkerTask {
   total_tokens?: number
   cost_usd?: number
   artifacts?: TaskArtifact[]
+  parent_task_id?: string | null
+  pipeline_id?: string | null
+  approval_reason?: string
+}
+
+export interface PipelineStepSpec {
+  title: string
+  instruction: string
+  adapter?: string
+  workspace?: string
+}
+
+export interface TaskPipeline {
+  id: string
+  name: string
+  status: string
+  current_step_index: number
+  total_steps: number
+  steps: PipelineStepSpec[]
+  task_ids: string[]
+  created_at: string
+  finished_at?: string | null
+}
+
+export interface McpServerStatus {
+  id: string
+  name: string
+  transport: 'stdio' | 'http'
+  command: string
+  args: string[]
+  url: string
+  enabled: boolean
+  tool_count: number
+  tools: Array<{ name: string; description: string }>
+  error: string
+}
+
+export interface ScheduleItem {
+  id: string
+  name: string
+  schedule_type: 'interval' | 'daily'
+  interval_minutes: number
+  daily_time: string
+  action_type: 'dispatch_worker' | 'orchestrator_prompt'
+  adapter: string
+  workspace: string
+  prompt: string
+  enabled: boolean
+  last_run_at?: string | null
+  created_at: string
 }
 
 export interface RoleUsageBucket {

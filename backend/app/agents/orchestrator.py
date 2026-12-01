@@ -9,7 +9,7 @@ import httpx
 
 from ..config import ConfigManager
 from ..memory.store import MemoryStore
-from ..models import ChatMessage
+from ..models import ChatMessage, CreateScheduleRequest, PipelineStepSpec
 from .worker_manager import WorkerManager
 
 logger = logging.getLogger(__name__)
@@ -101,6 +101,70 @@ OPENAI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "dispatch_pipeline",
+            "description": "【谨慎调用】创建多步骤智能体接力流水线（如先由 Claude Code 编写，再自动由 Codex/Gemini 审查与测试）。同样必须先征得用户确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "流水线名称"},
+                    "workspace": {"type": "string", "description": "可选工作目录"},
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "instruction": {"type": "string"},
+                                "adapter": {
+                                    "type": "string",
+                                    "enum": ["claude_code", "codex_cli", "gemini_cli", "custom_cli", "http_agent"],
+                                },
+                            },
+                            "required": ["title", "instruction"],
+                        },
+                    },
+                },
+                "required": ["name", "steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "approve_or_reject_task",
+            "description": "当有高风险后台任务处于等待人工审批状态，且用户明确说出批准或拒绝时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "approve": {"type": "boolean", "description": "true 批准执行，false 拒绝取消"},
+                },
+                "required": ["task_id", "approve"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_schedule",
+            "description": "创建定时巡检或周期自动化任务（如每天 09:00 或每隔 60 分钟自动执行）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "schedule_type": {"type": "string", "enum": ["daily", "interval"]},
+                    "daily_time": {"type": "string", "description": "HH:MM 格式，如 09:00"},
+                    "interval_minutes": {"type": "integer", "minimum": 1},
+                    "adapter": {"type": "string"},
+                    "prompt": {"type": "string", "description": "定时触发时执行的任务指令"},
+                },
+                "required": ["name", "schedule_type", "prompt"],
+            },
+        },
+    },
 ]
 
 ANTHROPIC_TOOLS = [
@@ -121,10 +185,47 @@ class OrchestratorAgent:
         config_manager: ConfigManager,
         memory_store: MemoryStore,
         worker_manager: WorkerManager,
+        mcp_manager: Optional[Any] = None,
+        scheduler: Optional[Any] = None,
     ):
         self.config_manager = config_manager
         self.memory_store = memory_store
         self.worker_manager = worker_manager
+        self.mcp_manager = mcp_manager
+        self.scheduler = scheduler
+
+    def _all_openai_tools(self) -> List[Dict[str, Any]]:
+        tools = list(OPENAI_TOOLS)
+        if self.mcp_manager:
+            tools.extend(self.mcp_manager.openai_tool_schemas())
+        return tools
+
+    def _all_anthropic_tools(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "name": t["function"]["name"],
+                "description": t["function"]["description"],
+                "input_schema": t["function"]["parameters"],
+            }
+            for t in self._all_openai_tools()
+        ]
+
+    def _auto_extract_memories(self, user_text: str) -> None:
+        cfg = self.config_manager.get()
+        if not (cfg.memory.enabled and cfg.memory.auto_extract):
+            return
+        text = user_text.strip()
+        if len(text) < 6 or len(text) > 220:
+            return
+        patterns = [
+            (r"(?:我平时|我习惯|我喜欢|我偏好|以后都|默认用).{3,}", "preference", 4),
+            (r"(?:我的项目在|代码目录在|工作区在|仓库在).{3,}", "project", 4),
+        ]
+        existing = {m.content for m in self.memory_store.list_memories(limit=60)}
+        for pat, cat, imp in patterns:
+            if re.search(pat, text) and text not in existing:
+                self.memory_store.add_memory(content=text, category=cat, tags=["auto"], importance=imp)
+                break
 
     async def handle_user_message(
         self,
@@ -154,6 +255,10 @@ class OrchestratorAgent:
                 reply_text = f"主对话模型请求失败（{exc}）。你可以在设置中检查 API 配置，或者直接使用本地指令如“让 claude code 帮我...”或“查看任务进度”。"
 
         assistant_msg = self.memory_store.add_message("assistant", reply_text, source=source, conversation_id=cid)
+        try:
+            self._auto_extract_memories(user_text)
+        except Exception:
+            pass
         return user_msg, assistant_msg
 
     def _build_system_prompt(self, current_query: str) -> str:
@@ -253,6 +358,49 @@ class OrchestratorAgent:
                 )
                 return json.dumps({"ok": True, "memory_id": mem.id}, ensure_ascii=False)
 
+            if name == "dispatch_pipeline":
+                raw_steps = args.get("steps") or []
+                steps = [PipelineStepSpec.model_validate(s) for s in raw_steps]
+                pipe = await self.worker_manager.dispatch_pipeline(
+                    name=args.get("name", "多智能体接力流水线"),
+                    steps=steps,
+                    workspace=args.get("workspace"),
+                )
+                return json.dumps(
+                    {"ok": True, "pipeline_id": pipe.id, "total_steps": pipe.total_steps},
+                    ensure_ascii=False,
+                )
+
+            if name == "approve_or_reject_task":
+                tid = args.get("task_id", "")
+                approve = bool(args.get("approve", False))
+                task = (
+                    await self.worker_manager.approve_task(tid)
+                    if approve
+                    else await self.worker_manager.reject_task(tid)
+                )
+                if not task:
+                    return json.dumps({"ok": False, "error": "未找到该任务"}, ensure_ascii=False)
+                return json.dumps({"ok": True, "task_id": task.id, "status": task.status.value}, ensure_ascii=False)
+
+            if name == "create_schedule":
+                if not self.scheduler:
+                    return json.dumps({"ok": False, "error": "定时调度器未启用"}, ensure_ascii=False)
+                item = self.scheduler.create(
+                    CreateScheduleRequest(
+                        name=args.get("name", "定时任务"),
+                        schedule_type=args.get("schedule_type", "interval"),
+                        daily_time=args.get("daily_time", "09:00"),
+                        interval_minutes=int(args.get("interval_minutes") or 60),
+                        adapter=args.get("adapter") or "claude_code",
+                        prompt=args.get("prompt", ""),
+                    )
+                )
+                return json.dumps({"ok": True, "schedule_id": item.id, "name": item.name}, ensure_ascii=False)
+
+            if name.startswith("mcp__") and self.mcp_manager:
+                return await self.mcp_manager.call_tool(name, args)
+
             return json.dumps({"ok": False, "error": f"Unknown tool: {name}"}, ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
@@ -278,7 +426,7 @@ class OrchestratorAgent:
                     "model": cfg.model,
                     "messages": messages,
                     "temperature": cfg.temperature,
-                    "tools": OPENAI_TOOLS,
+                    "tools": self._all_openai_tools(),
                     "tool_choice": "auto",
                 }
                 resp = await client.post(url, headers=headers, json=payload)
@@ -340,7 +488,7 @@ class OrchestratorAgent:
                     "max_tokens": 1024,
                     "system": system_prompt,
                     "messages": messages,
-                    "tools": ANTHROPIC_TOOLS,
+                    "tools": self._all_anthropic_tools(),
                 }
                 resp = await client.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
