@@ -83,14 +83,24 @@ class VoicePipeline:
         try:
             import sounddevice as sd
 
+            hostapis = sd.query_hostapis()
+            default_in = sd.default.device[0] if sd.default.device else None
             for idx, dev in enumerate(sd.query_devices()):
                 if dev.get("max_input_channels", 0) > 0:
+                    name = str(dev.get("name", f"Mic {idx}"))
+                    h_idx = dev.get("hostapi", 0)
+                    h_name = hostapis[h_idx]["name"] if 0 <= h_idx < len(hostapis) else ""
+                    low = name.lower()
+                    is_virtual = any(k in low for k in ["todes", "virtual", "sunlogin", "vb-cable", "steam", "oray"])
                     devices.append(
                         {
                             "index": idx,
-                            "name": dev.get("name", f"Mic {idx}"),
+                            "name": f"{name} [{h_name}]" if h_name else name,
+                            "raw_name": name,
                             "channels": dev.get("max_input_channels", 1),
                             "sample_rate": dev.get("default_samplerate", 16000),
+                            "is_default": idx == default_in,
+                            "is_virtual": is_virtual,
                         }
                     )
         except Exception as exc:
@@ -125,33 +135,71 @@ class VoicePipeline:
             self._set_state(VoiceState.IDLE)
         return self.status_snapshot()
 
+    @staticmethod
+    def _resample_to_16k(chunk: np.ndarray, src_rate: int) -> np.ndarray:
+        if src_rate == 16000 or chunk.size == 0:
+            return chunk.astype(np.float32)
+        target_len = max(1, int(round(chunk.size * 16000.0 / float(src_rate))))
+        x_old = np.linspace(0.0, 1.0, num=chunk.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+        return np.interp(x_new, x_old, chunk).astype(np.float32)
+
     def _start_mic_stream(self) -> None:
         self._stop_mic_stream()
         cfg = self.config_manager.get()
         try:
             import sounddevice as sd
 
-            def callback(indata, frames, time_info, status):
-                if not self._running:
-                    return
-                chunk = indata[:, 0].copy().astype(np.float32)
-                try:
-                    self._audio_queue.put_nowait(chunk)
-                except queue.Full:
-                    pass
+            dev_idx = cfg.wake.mic_device_index
+            try:
+                dev_info = sd.query_devices(dev_idx, "input") if dev_idx is not None else sd.query_devices(kind="input")
+                native_sr = int(dev_info.get("default_samplerate") or 16000)
+            except Exception:
+                native_sr = 16000
 
-            self._stream = sd.InputStream(
-                samplerate=self.SAMPLE_RATE,
-                channels=1,
-                dtype="float32",
-                blocksize=self.BLOCK_SIZE,
-                device=cfg.wake.mic_device_index,
-                callback=callback,
-            )
-            self._stream.start()
-            self._active_device_index = cfg.wake.mic_device_index
+            # Try 16kHz first; if hardware/WASAPI rejects 16kHz, fall back to device native rate and resample
+            chosen_sr = self.SAMPLE_RATE
+            block_size = self.BLOCK_SIZE
+
+            def make_callback(sr: int):
+                def callback(indata, frames, time_info, status):
+                    if not self._running:
+                        return
+                    chunk = indata[:, 0].copy().astype(np.float32)
+                    if sr != self.SAMPLE_RATE:
+                        chunk = self._resample_to_16k(chunk, sr)
+                    try:
+                        self._audio_queue.put_nowait(chunk)
+                    except queue.Full:
+                        pass
+                return callback
+
+            try:
+                self._stream = sd.InputStream(
+                    samplerate=chosen_sr,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=block_size,
+                    device=dev_idx,
+                    callback=make_callback(chosen_sr),
+                )
+                self._stream.start()
+            except Exception:
+                chosen_sr = native_sr
+                block_size = max(512, int(native_sr * 0.1))
+                self._stream = sd.InputStream(
+                    samplerate=chosen_sr,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=block_size,
+                    device=dev_idx,
+                    callback=make_callback(chosen_sr),
+                )
+                self._stream.start()
+
+            self._active_device_index = dev_idx
             self._mic_error = ""
-            logger.info("Microphone stream started at %dHz (device=%s)", self.SAMPLE_RATE, cfg.wake.mic_device_index)
+            logger.info("Microphone stream started at %dHz (device=%s)", chosen_sr, dev_idx)
         except Exception as exc:
             self._mic_error = str(exc)
             self._stream = None
@@ -247,10 +295,29 @@ class VoicePipeline:
 
         matched_wake = self.wake_engine.match_text_fallback(transcript) or ""
 
+        active_dev_name = ""
+        try:
+            import sounddevice as sd
+
+            info = sd.query_devices(cfg.wake.mic_device_index, "input") if cfg.wake.mic_device_index is not None else sd.query_devices(kind="input")
+            active_dev_name = str(info.get("name") or "")
+        except Exception:
+            pass
+
+        is_virtual_mic = any(k in active_dev_name.lower() for k in ["todes", "virtual", "sunlogin", "vb-cable", "oray"])
+
         if not mic_ok:
-            diagnosis = (
-                f"麦克风音量过低或静音（峰值 {peak_rms:.4f}）。请检查麦克风是否静音、系统隐私权限，或在上方切换其他输入设备。"
-            )
+            if is_virtual_mic:
+                diagnosis = (
+                    f"检测到当前使用的是虚拟麦克风「{active_dev_name}」且无声音输入（峰值 {peak_rms:.4f}）。"
+                    "如果你正在用 ToDesk/向日葵远程控制，请在远控顶部工具栏开启「麦克风/语音传声」；"
+                    "如果你在本机操作，请插入物理麦克风并在上方切换输入设备。"
+                )
+            else:
+                diagnosis = (
+                    f"麦克风「{active_dev_name or '默认设备'}」音量过低或静音（峰值 {peak_rms:.4f}）。"
+                    "请检查麦克风是否静音、Windows 麦克风隐私权限，或在上方切换其他输入设备。"
+                )
         elif not self.asr_engine.is_ready:
             diagnosis = "麦克风收音正常！但尚未加载离线语音识别模型（asr-sensevoice），请先下载或导入模型。"
         elif not transcript:
