@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import {
+  BookOpen,
   Brain,
   Clock,
   Cpu,
@@ -16,6 +17,7 @@ import {
 import { useBackend } from './hooks/useBackend'
 import { FloatingOrb } from './components/FloatingOrb'
 import { ChatPanel } from './components/ChatPanel'
+import { ClassroomPanel } from './components/ClassroomPanel'
 import { WorkersPanel } from './components/WorkersPanel'
 import { ArtifactsPanel } from './components/ArtifactsPanel'
 import { AutomationPanel } from './components/AutomationPanel'
@@ -23,7 +25,7 @@ import { VoicePanel } from './components/VoicePanel'
 import { MemoryPanel } from './components/MemoryPanel'
 import { SettingsPanel } from './components/SettingsPanel'
 
-type Tab = 'chat' | 'workers' | 'artifacts' | 'automation' | 'voice' | 'memory' | 'settings'
+type Tab = 'classroom' | 'chat' | 'workers' | 'artifacts' | 'automation' | 'voice' | 'memory' | 'settings'
 
 export const App: React.FC = () => {
   const isOrbRoute = window.location.hash === '#orb'
@@ -48,6 +50,7 @@ export const App: React.FC = () => {
   }
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
+    { id: 'classroom', label: '像素教室', icon: <BookOpen className="w-4 h-4" /> },
     { id: 'chat', label: '主脑对话', icon: <MessageSquare className="w-4 h-4" /> },
     {
       id: 'workers',
@@ -246,6 +249,21 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="flex-1 overflow-hidden">
+        {tab === 'classroom' && (
+          <ClassroomPanel
+            voiceStatus={backend.voiceStatus}
+            tasks={backend.tasks}
+            messages={backend.messages}
+            totalTokens={backend.usage.grand_total_tokens}
+            defaultWorkspace={backend.config?.workers.default_workspace || ''}
+            onWake={backend.triggerWake}
+            onCreateTask={backend.createTask}
+            onApproveTask={backend.approveTask}
+            onRejectTask={backend.rejectTask}
+            onJumpToTab={(target) => setTab(target)}
+          />
+        )}
+
         {tab === 'chat' && (
           <ChatPanel
             conversations={backend.conversations}

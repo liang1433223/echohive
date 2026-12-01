@@ -32,3 +32,66 @@ body,
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.45);
 }
+
+/* 3D Pixel Classroom Animations */
+@keyframes voxel-teacher-idle {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-4px); }
+}
+
+@keyframes voxel-teacher-active {
+  0%, 100% { transform: translateY(0px) scale(1); }
+  50% { transform: translateY(-7px) scale(1.03); }
+}
+
+@keyframes voxel-student-work {
+  0%, 100% { transform: translateY(0px) rotate(-0.8deg); }
+  50% { transform: translateY(-3px) rotate(0.8deg); }
+}
+
+@keyframes voxel-student-sleep {
+  0%, 100% { transform: scaleY(1) translateY(0px); }
+  50% { transform: scaleY(1.035) translateY(-1.5px); }
+}
+
+@keyframes zzz-float {
+  0% { opacity: 0; transform: translate(0, 6px) scale(0.7); }
+  25% { opacity: 0.95; }
+  80% { opacity: 0.85; }
+  100% { opacity: 0; transform: translate(14px, -28px) scale(1.15); }
+}
+
+@keyframes spark-float {
+  0% { opacity: 0; transform: translateY(4px) scale(0.75); }
+  30% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-24px) scale(1.1); }
+}
+
+.anim-teacher-idle {
+  animation: voxel-teacher-idle 3s ease-in-out infinite;
+}
+.anim-teacher-active {
+  animation: voxel-teacher-active 0.85s ease-in-out infinite;
+}
+.anim-student-work {
+  animation: voxel-student-work 0.55s ease-in-out infinite;
+}
+.anim-student-sleep {
+  animation: voxel-student-sleep 2.8s ease-in-out infinite;
+  transform-origin: bottom center;
+}
+.anim-zzz-1 {
+  animation: zzz-float 2.6s ease-out infinite;
+}
+.anim-zzz-2 {
+  animation: zzz-float 2.6s ease-out 0.85s infinite;
+}
+.anim-zzz-3 {
+  animation: zzz-float 2.6s ease-out 1.7s infinite;
+}
+.anim-spark-1 {
+  animation: spark-float 1.6s ease-out infinite;
+}
+.anim-spark-2 {
+  animation: spark-float 1.6s ease-out 0.8s infinite;
+}
