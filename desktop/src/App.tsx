@@ -242,10 +242,14 @@ export const App: React.FC = () => {
           <VoicePanel
             config={backend.config}
             voices={backend.voices}
+            audioDevices={backend.audioDevices}
+            audioLevel={backend.audioLevel}
             models={backend.models}
             voiceStatus={backend.voiceStatus}
             onSaveConfig={backend.saveConfig}
             onSpeak={backend.speakText}
+            onTestMic={backend.testMic}
+            onPlaybackMicTest={backend.playbackMicTest}
             onDownloadModel={backend.downloadModel}
             onImportModelPath={backend.importModelPath}
             onImportModelFile={backend.importModelFile}

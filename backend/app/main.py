@@ -858,6 +858,23 @@ async def voice_reload():
     return voice_pipeline.reload_engines()
 
 
+class MicTestRequest(BaseModel):
+    duration_sec: float = 3.0
+
+
+@app.post("/api/voice/test-mic")
+async def voice_test_mic(req: MicTestRequest):
+    return await voice_pipeline.run_mic_test(duration_sec=req.duration_sec)
+
+
+@app.post("/api/voice/test-mic/playback")
+async def voice_test_mic_playback():
+    ok = await voice_pipeline.playback_last_test_audio()
+    if not ok:
+        raise HTTPException(status_code=404, detail="暂无可回放的测试录音，请先点击开始测试")
+    return {"ok": True}
+
+
 @app.get("/api/models")
 async def list_models():
     return [m.model_dump() for m in model_manager.list_status()]

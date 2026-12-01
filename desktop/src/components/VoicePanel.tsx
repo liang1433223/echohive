@@ -1,14 +1,39 @@
 import React, { useRef, useState } from 'react'
-import { Check, Download, FolderInput, Mic, Plus, Trash2, Upload, Volume2 } from 'lucide-react'
-import { AppConfig, ModelArtifactStatus, VoiceProfile, VoiceStatusSnapshot } from '../types'
+import {
+  Activity,
+  Check,
+  CheckCircle2,
+  Download,
+  FolderInput,
+  Loader2,
+  Mic,
+  Play,
+  Plus,
+  Trash2,
+  Upload,
+  Volume2,
+  XCircle,
+} from 'lucide-react'
+import {
+  AppConfig,
+  AudioDevice,
+  MicTestResult,
+  ModelArtifactStatus,
+  VoiceProfile,
+  VoiceStatusSnapshot,
+} from '../types'
 
 interface Props {
   config: AppConfig
   voices: VoiceProfile[]
+  audioDevices: AudioDevice[]
+  audioLevel: number
   models: ModelArtifactStatus[]
   voiceStatus: VoiceStatusSnapshot
   onSaveConfig: (next: AppConfig) => Promise<unknown>
   onSpeak: (text: string, voiceId?: string, speed?: number) => Promise<unknown>
+  onTestMic: (durationSec?: number) => Promise<MicTestResult>
+  onPlaybackMicTest: () => Promise<unknown>
   onDownloadModel: (modelId: string) => Promise<unknown>
   onImportModelPath: (modelId: string, path: string) => Promise<unknown>
   onImportModelFile: (modelId: string, file: File) => Promise<unknown>
@@ -18,10 +43,14 @@ interface Props {
 export const VoicePanel: React.FC<Props> = ({
   config,
   voices,
+  audioDevices,
+  audioLevel,
   models,
   voiceStatus,
   onSaveConfig,
   onSpeak,
+  onTestMic,
+  onPlaybackMicTest,
   onDownloadModel,
   onImportModelPath,
   onImportModelFile,
@@ -30,10 +59,44 @@ export const VoicePanel: React.FC<Props> = ({
   const [newPhrase, setNewPhrase] = useState('')
   const [previewText, setPreviewText] = useState('你好，我是你的桌面语音主智能体灵犀，后台任务正在稳步推进中。')
   const [saving, setSaving] = useState(false)
+  const [testingMic, setTestingMic] = useState(false)
+  const [micTestResult, setMicTestResult] = useState<MicTestResult | null>(null)
+  const [playingBack, setPlayingBack] = useState(false)
   const [importPaths, setImportPaths] = useState<Record<string, string>>({})
   const [importingId, setImportingId] = useState<string | null>(null)
   const [importFeedback, setImportFeedback] = useState<Record<string, string>>({})
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({})
+
+  const handleRunMicTest = async () => {
+    setTestingMic(true)
+    setMicTestResult(null)
+    try {
+      const res = await onTestMic(3)
+      setMicTestResult(res)
+    } catch (err) {
+      setMicTestResult({
+        ok: false,
+        mic_ok: false,
+        peak_level: 0,
+        avg_level: 0,
+        transcript: '',
+        matched_wake_word: '',
+        has_playback: false,
+        diagnosis: `测试出错：${String(err)}`,
+      })
+    } finally {
+      setTestingMic(false)
+    }
+  }
+
+  const handlePlayback = async () => {
+    setPlayingBack(true)
+    try {
+      await onPlaybackMicTest()
+    } finally {
+      setPlayingBack(false)
+    }
+  }
 
   const handleImportFile = async (modelId: string, file?: File) => {
     if (!file) return
@@ -123,6 +186,134 @@ export const VoicePanel: React.FC<Props> = ({
 
   return (
     <div className="h-full overflow-y-auto p-5 space-y-6">
+      {/* Section 0: Microphone Diagnostics & 3s Voice Recognition Test */}
+      <section className="rounded-2xl bg-surface-900/70 border border-slate-800 p-5 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+              <Activity className="w-4 h-4 text-emerald-400" />
+              麦克风与离线语音识别自检
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              实时查看麦克风收音电平，或点击下方录制 3 秒验证收音质量、回放人声与离线识别准确度。
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {micTestResult?.has_playback && (
+              <button
+                type="button"
+                onClick={handlePlayback}
+                disabled={playingBack || testingMic}
+                className="px-3 py-1.5 rounded-xl bg-surface-800 hover:bg-surface-700 disabled:opacity-50 text-slate-200 border border-slate-700 text-xs flex items-center gap-1"
+              >
+                <Play className="w-3.5 h-3.5 text-sky-400" />
+                {playingBack ? '回放中...' : '回放录音'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleRunMicTest}
+              disabled={testingMic}
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-all ${
+                testingMic
+                  ? 'bg-rose-500 text-white shadow-[0_0_16px_rgba(244,63,94,0.6)]'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+              }`}
+            >
+              {testingMic ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  正在录音 3 秒，请对着麦克风说话...
+                </>
+              ) : (
+                <>
+                  <Mic className="w-3.5 h-3.5" />
+                  开始 3 秒语音测试
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+          <label className="text-xs text-slate-300 space-y-1">
+            <span>当前麦克风输入设备</span>
+            <select
+              value={config.wake.mic_device_index ?? ''}
+              onChange={(e) => {
+                const val = e.target.value === '' ? null : Number(e.target.value)
+                onSaveConfig({
+                  ...config,
+                  wake: { ...config.wake, mic_device_index: val },
+                })
+              }}
+              className="w-full bg-surface-950 border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-slate-100"
+            >
+              <option value="">系统默认麦克风</option>
+              {audioDevices.map((d) => (
+                <option key={d.index} value={d.index}>
+                  [{d.index}] {d.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-300">实时麦克风音量电平</span>
+              <span className={voiceStatus.mic_running ? 'text-emerald-400' : 'text-rose-400'}>
+                {voiceStatus.mic_running
+                  ? `收音中 (${Math.round(audioLevel * 100)}%)`
+                  : `未开启: ${voiceStatus.mic_error || '无设备'}`}
+              </span>
+            </div>
+            <div className="h-3 rounded-full bg-surface-950 border border-slate-800 overflow-hidden p-0.5">
+              <div
+                className={`h-full rounded-full transition-all duration-75 ${
+                  audioLevel > 0.65
+                    ? 'bg-rose-500'
+                    : audioLevel > 0.15
+                    ? 'bg-emerald-400'
+                    : 'bg-sky-500'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(2, Math.round(audioLevel * 100)))}%` }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {micTestResult && (
+          <div
+            className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+              micTestResult.mic_ok
+                ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-100'
+                : 'bg-rose-500/10 border-rose-500/35 text-rose-100'
+            }`}
+          >
+            <div className="flex items-center gap-2 font-semibold">
+              {micTestResult.mic_ok ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : (
+                <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              )}
+              <span>{micTestResult.diagnosis}</span>
+            </div>
+            <div className="text-[11px] opacity-85 flex flex-wrap gap-4">
+              <span>峰值音量：{Math.round(micTestResult.peak_level * 100)}%</span>
+              <span>平均音量：{Math.round(micTestResult.avg_level * 100)}%</span>
+              {micTestResult.matched_wake_word && (
+                <span className="text-amber-300">命中唤醒词：「{micTestResult.matched_wake_word}」</span>
+              )}
+            </div>
+            {micTestResult.transcript && (
+              <div className="mt-1 px-3 py-2 rounded-lg bg-black/30 border border-white/10 text-slate-100">
+                离线识别结果：<span className="font-semibold text-sky-300">「{micTestResult.transcript}」</span>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Section 1: Custom Wake Words */}
       <section className="rounded-2xl bg-surface-900/70 border border-slate-800 p-5 space-y-4">
         <div className="flex items-center justify-between">

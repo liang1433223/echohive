@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AppConfig,
+  AudioDevice,
   ChatMessage,
   ConversationSession,
   McpServerStatus,
   MemoryItem,
+  MicTestResult,
   ModelArtifactStatus,
   PipelineStepSpec,
   ScheduleItem,
@@ -29,6 +31,7 @@ export function useBackend() {
   const [tasks, setTasks] = useState<WorkerTask[]>([])
   const [memories, setMemories] = useState<MemoryItem[]>([])
   const [voices, setVoices] = useState<VoiceProfile[]>([])
+  const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([])
   const [models, setModels] = useState<ModelArtifactStatus[]>([])
   const [artifacts, setArtifacts] = useState<TaskArtifact[]>([])
   const [pipelines, setPipelines] = useState<TaskPipeline[]>([])
@@ -83,12 +86,13 @@ export function useBackend() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [cfg, convData, tks, mems, vcs, mds, vst, usg, arts, pipes, mcps, schs] = await Promise.all([
+      const [cfg, convData, tks, mems, vcs, devs, mds, vst, usg, arts, pipes, mcps, schs] = await Promise.all([
         apiFetch<AppConfig>('/api/config'),
         apiFetch<{ active_id: string; items: ConversationSession[] }>('/api/conversations'),
         apiFetch<WorkerTask[]>('/api/tasks'),
         apiFetch<MemoryItem[]>('/api/memories'),
         apiFetch<VoiceProfile[]>('/api/voice/voices'),
+        apiFetch<AudioDevice[]>('/api/voice/devices'),
         apiFetch<ModelArtifactStatus[]>('/api/models'),
         apiFetch<VoiceStatusSnapshot>('/api/voice/status'),
         apiFetch<UsageSummary>('/api/usage'),
@@ -108,6 +112,7 @@ export function useBackend() {
       setTasks(tks)
       setMemories(mems)
       setVoices(vcs)
+      setAudioDevices(devs)
       setModels(mds)
       setVoiceStatus(vst)
       setUsage(usg)
@@ -379,6 +384,18 @@ export function useBackend() {
     [apiFetch]
   )
   const stopSpeaking = useCallback(() => apiFetch('/api/voice/stop', { method: 'POST' }), [apiFetch])
+  const testMic = useCallback(
+    (durationSec = 3) =>
+      apiFetch<MicTestResult>('/api/voice/test-mic', {
+        method: 'POST',
+        body: JSON.stringify({ duration_sec: durationSec }),
+      }),
+    [apiFetch]
+  )
+  const playbackMicTest = useCallback(
+    () => apiFetch('/api/voice/test-mic/playback', { method: 'POST' }),
+    [apiFetch]
+  )
   const downloadModel = useCallback(
     (modelId: string) => apiFetch(`/api/models/${modelId}/download`, { method: 'POST' }),
     [apiFetch]
@@ -600,6 +617,7 @@ export function useBackend() {
     tasks,
     memories,
     voices,
+    audioDevices,
     models,
     artifacts,
     pipelines,
@@ -630,6 +648,8 @@ export function useBackend() {
     stopPtt,
     speakText,
     stopSpeaking,
+    testMic,
+    playbackMicTest,
     downloadModel,
     importModelPath,
     importModelFile,

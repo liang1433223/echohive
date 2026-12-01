@@ -244,6 +244,26 @@ export interface ModelArtifactStatus {
   error: string
 }
 
+export interface AudioDevice {
+  index: number
+  name: string
+  channels: number
+  sample_rate: number
+}
+
+export interface MicTestResult {
+  ok: boolean
+  mic_ok: boolean
+  peak_level: number
+  avg_level: number
+  peak_rms?: number
+  vad_threshold?: number
+  transcript: string
+  matched_wake_word: string
+  has_playback: boolean
+  diagnosis: string
+}
+
 export interface VoiceStatusSnapshot {
   state: VoiceState
   wake_ready: boolean

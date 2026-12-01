@@ -57,6 +57,10 @@ class VoicePipeline:
         self._last_speech_ts: float = 0.0
         self._has_speech: bool = False
         self._mic_error: str = ""
+        self._active_device_index: Optional[int] = None
+        self._test_capture_active: bool = False
+        self._test_capture_chunks: List[np.ndarray] = []
+        self._last_test_audio: Optional[np.ndarray] = None
 
     @property
     def state(self) -> VoiceState:
@@ -113,6 +117,8 @@ class VoicePipeline:
         self.wake_engine.configure(cfg.wake)
         self.asr_engine.configure(cfg.asr)
         self.tts_engine.configure(cfg.tts)
+        if self._running and (self._stream is None or self._active_device_index != cfg.wake.mic_device_index):
+            self._start_mic_stream()
         if cfg.wake.enabled and self.wake_engine.is_ready:
             self._set_state(VoiceState.LISTENING_WAKE)
         else:
@@ -143,8 +149,9 @@ class VoicePipeline:
                 callback=callback,
             )
             self._stream.start()
+            self._active_device_index = cfg.wake.mic_device_index
             self._mic_error = ""
-            logger.info("Microphone stream started at %dHz", self.SAMPLE_RATE)
+            logger.info("Microphone stream started at %dHz (device=%s)", self.SAMPLE_RATE, cfg.wake.mic_device_index)
         except Exception as exc:
             self._mic_error = str(exc)
             self._stream = None
@@ -185,6 +192,101 @@ class VoicePipeline:
             self._manual_recording = False
             self._finish_recording()
 
+    async def run_mic_test(self, duration_sec: float = 3.0) -> Dict[str, Any]:
+        """Record a short clip from the active mic stream, measure audio levels, and run offline ASR."""
+        duration = max(1.0, min(8.0, float(duration_sec)))
+        cfg = self.config_manager.get()
+
+        if self._stream is None:
+            self._start_mic_stream()
+        if self._stream is None:
+            return {
+                "ok": False,
+                "mic_ok": False,
+                "peak_level": 0.0,
+                "avg_level": 0.0,
+                "transcript": "",
+                "matched_wake_word": "",
+                "has_playback": False,
+                "diagnosis": f"无法打开麦克风设备：{self._mic_error or '未检测到可用麦克风'}",
+            }
+
+        self.tts_engine.stop()
+        self._test_capture_chunks = []
+        self._test_capture_active = True
+        try:
+            await asyncio.sleep(duration)
+        finally:
+            self._test_capture_active = False
+
+        chunks = list(self._test_capture_chunks)
+        self._test_capture_chunks = []
+        if not chunks:
+            return {
+                "ok": False,
+                "mic_ok": False,
+                "peak_level": 0.0,
+                "avg_level": 0.0,
+                "transcript": "",
+                "matched_wake_word": "",
+                "has_playback": False,
+                "diagnosis": "未采集到任何音频帧，请检查系统麦克风权限或切换其他输入设备。",
+            }
+
+        audio = np.concatenate(chunks, axis=0).astype(np.float32)
+        self._last_test_audio = audio
+
+        rms_values = [float(np.sqrt(np.mean(c * c))) for c in chunks if c.size > 0]
+        peak_rms = max(rms_values) if rms_values else 0.0
+        avg_rms = float(np.mean(rms_values)) if rms_values else 0.0
+        mic_ok = peak_rms >= 0.008
+
+        transcript = ""
+        if self.asr_engine.is_ready and mic_ok:
+            transcript = await asyncio.to_thread(self.asr_engine.transcribe, audio, self.SAMPLE_RATE)
+
+        matched_wake = self.wake_engine.match_text_fallback(transcript) or ""
+
+        if not mic_ok:
+            diagnosis = (
+                f"麦克风音量过低或静音（峰值 {peak_rms:.4f}）。请检查麦克风是否静音、系统隐私权限，或在上方切换其他输入设备。"
+            )
+        elif not self.asr_engine.is_ready:
+            diagnosis = "麦克风收音正常！但尚未加载离线语音识别模型（asr-sensevoice），请先下载或导入模型。"
+        elif not transcript:
+            diagnosis = (
+                f"麦克风收音正常（峰值 {peak_rms:.3f}），但未识别出清晰语音，请靠近麦克风并吐字清晰重试。"
+            )
+        else:
+            diagnosis = f"麦克风与离线语音识别均正常！（峰值 {peak_rms:.3f}）"
+
+        return {
+            "ok": mic_ok,
+            "mic_ok": mic_ok,
+            "peak_level": round(min(1.0, peak_rms * 10.0), 3),
+            "avg_level": round(min(1.0, avg_rms * 10.0), 3),
+            "peak_rms": round(peak_rms, 4),
+            "vad_threshold": cfg.asr.vad_energy_threshold,
+            "transcript": transcript,
+            "matched_wake_word": matched_wake,
+            "has_playback": True,
+            "diagnosis": diagnosis,
+        }
+
+    async def playback_last_test_audio(self) -> bool:
+        if self._last_test_audio is None or self._last_test_audio.size == 0:
+            return False
+        audio = self._last_test_audio.copy()
+
+        def _play():
+            import sounddevice as sd
+
+            sd.play(audio, samplerate=self.SAMPLE_RATE)
+            sd.wait()
+
+        await asyncio.to_thread(_play)
+        return True
+
     async def speak_async(self, text: str, voice_id: Optional[str] = None, speed: Optional[float] = None) -> None:
         cfg = self.config_manager.get()
         prev_state = VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE
@@ -216,6 +318,10 @@ class VoicePipeline:
             if now - last_level_emit >= 0.08:
                 last_level_emit = now
                 self._schedule(self.on_audio_level(min(1.0, rms * 10.0)))
+
+            if self._test_capture_active:
+                self._test_capture_chunks.append(chunk)
+                continue
 
             cfg = self.config_manager.get()
 
