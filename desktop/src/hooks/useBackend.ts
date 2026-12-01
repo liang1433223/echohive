@@ -12,6 +12,8 @@ import {
   ScheduleItem,
   TaskArtifact,
   TaskPipeline,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   UsageSummary,
   VoiceProfile,
   VoiceState,
@@ -37,6 +39,9 @@ export function useBackend() {
   const [pipelines, setPipelines] = useState<TaskPipeline[]>([])
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([])
   const [schedules, setSchedules] = useState<ScheduleItem[]>([])
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [usage, setUsage] = useState<UsageSummary>({
     orchestrator: { calls: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: 0 },
     worker: { calls: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, cost_usd: 0 },
@@ -195,6 +200,8 @@ export function useBackend() {
             )
           } else if (evt.type === 'schedules_updated') {
             apiFetch<ScheduleItem[]>('/api/schedules').then(setSchedules).catch(() => {})
+          } else if (evt.type === 'update_progress') {
+            setUpdateProgress(p as unknown as UpdateProgressEvent)
           }
         } catch {
           // ignore malformed ws frame
@@ -604,6 +611,23 @@ export function useBackend() {
     [apiFetch]
   )
 
+  const checkUpdate = useCallback(async () => {
+    setCheckingUpdate(true)
+    setUpdateProgress(null)
+    try {
+      const res = await apiFetch<UpdateCheckResult>('/api/update/check')
+      setUpdateInfo(res)
+      return res
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }, [apiFetch])
+
+  const applyUpdate = useCallback(async () => {
+    setUpdateProgress({ status: 'starting', message: '正在连接 GitHub 开始更新...', progress: 0.05, done: false, error: '' })
+    return apiFetch('/api/update/apply', { method: 'POST' })
+  }, [apiFetch])
+
   const activeWorkerCount = tasks.filter(
     (t) => t.status === 'running' || t.status === 'queued' || t.status === 'waiting_approval'
   ).length
@@ -623,6 +647,9 @@ export function useBackend() {
     pipelines,
     mcpServers,
     schedules,
+    updateInfo,
+    updateProgress,
+    checkingUpdate,
     usage,
     voiceStatus,
     audioLevel,
@@ -672,5 +699,7 @@ export function useBackend() {
     toggleSchedule,
     runScheduleNow,
     deleteSchedule,
+    checkUpdate,
+    applyUpdate,
   }
 }

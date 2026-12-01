@@ -3,10 +3,13 @@ import {
   Brain,
   Clock,
   Cpu,
+  Download,
+  Loader2,
   MessageSquare,
   Mic,
   Package,
   Radio,
+  RefreshCw,
   Settings,
   Sparkles,
 } from 'lucide-react'
@@ -126,6 +129,73 @@ export const App: React.FC = () => {
             <Radio className="w-3.5 h-3.5 text-sky-400" />
             切换悬浮唤醒球
           </button>
+
+          {/* In-App GitHub Updater Card */}
+          <div className="p-2.5 rounded-xl bg-surface-950/80 border border-slate-800 text-[11px] space-y-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-slate-300 font-medium">
+                版本 v{backend.updateInfo?.current_version || '1.2.1'}
+              </span>
+              <button
+                type="button"
+                onClick={() => backend.checkUpdate()}
+                disabled={backend.checkingUpdate}
+                className="text-[10px] px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 flex items-center gap-1"
+              >
+                {backend.checkingUpdate ? (
+                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-2.5 h-2.5" />
+                )}
+                检查更新
+              </button>
+            </div>
+
+            {backend.updateInfo && !backend.updateProgress && (
+              backend.updateInfo.has_update ? (
+                <div className="space-y-1.5">
+                  <div className="text-[10px] text-amber-300">
+                    发现新版本 v{backend.updateInfo.latest_version}
+                    {backend.updateInfo.commits_behind
+                      ? `（落后 ${backend.updateInfo.commits_behind} 次提交）`
+                      : ''}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => backend.applyUpdate()}
+                    className="w-full py-1.5 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center justify-center gap-1"
+                  >
+                    <Download className="w-3 h-3" />
+                    {backend.updateInfo.mode === 'git' ? '一键拉取更新' : '下载并安装更新'}
+                  </button>
+                </div>
+              ) : (
+                <div className="text-[10px] text-emerald-400">
+                  {backend.updateInfo.error ? backend.updateInfo.error : '当前已是最新版本'}
+                </div>
+              )
+            )}
+
+            {backend.updateProgress && (
+              <div className="space-y-1">
+                <div
+                  className={`text-[10px] leading-snug ${
+                    backend.updateProgress.error ? 'text-rose-400' : 'text-sky-300'
+                  }`}
+                >
+                  {backend.updateProgress.message}
+                </div>
+                {!backend.updateProgress.done && (
+                  <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-400 transition-all"
+                      style={{ width: `${Math.round(backend.updateProgress.progress * 100)}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="p-2.5 rounded-xl bg-surface-950/80 border border-slate-800 text-[11px] space-y-1">
             <div className="flex items-center justify-between text-slate-300 font-medium">

@@ -42,6 +42,7 @@ from .models import (
 )
 from .models_manager import ModelManager
 from .scheduler import AutomationScheduler
+from .updater import AppUpdater
 from .voice.pipeline import VoicePipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -150,6 +151,13 @@ async def _on_schedule_trigger(item: ScheduleItem) -> None:
 
 
 scheduler = AutomationScheduler(memory_store=memory_store, on_trigger=_on_schedule_trigger)
+
+
+async def _on_update_progress(payload: Dict[str, Any]) -> None:
+    await hub.broadcast("update_progress", payload)
+
+
+app_updater = AppUpdater(on_progress=_on_update_progress)
 
 worker_manager = WorkerManager(
     config_manager=config_manager,
@@ -949,3 +957,15 @@ async def delete_model(model_id: str):
     ok = model_manager.delete_model(model_id)
     voice_pipeline.reload_engines()
     return {"ok": ok}
+
+
+# --- GitHub In-App Updater ---
+@app.get("/api/update/check")
+async def check_update():
+    return await app_updater.check_for_updates()
+
+
+@app.post("/api/update/apply")
+async def apply_update():
+    asyncio.create_task(app_updater.apply_update())
+    return {"ok": True, "message": "已开始更新，请查看进度提示"}

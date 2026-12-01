@@ -264,6 +264,29 @@ export interface MicTestResult {
   diagnosis: string
 }
 
+export interface UpdateCheckResult {
+  ok: boolean
+  current_version: string
+  latest_version: string
+  has_update: boolean
+  mode: 'git' | 'release'
+  commits_behind?: number
+  release_notes?: string
+  release_url?: string
+  asset_name?: string
+  asset_url?: string
+  asset_size_mb?: number
+  error?: string
+}
+
+export interface UpdateProgressEvent {
+  status: string
+  message: string
+  progress: number
+  done: boolean
+  error: string
+}
+
 export interface VoiceStatusSnapshot {
   state: VoiceState
   wake_ready: boolean
