@@ -30,6 +30,9 @@ def _parse_version(v: str) -> Tuple[int, ...]:
 
 
 def get_current_version() -> str:
+    env_ver = os.environ.get("ECHOHIVE_VERSION", "").strip()
+    if env_ver:
+        return env_ver
     pkg = APP_ROOT.parent / "desktop" / "package.json"
     if pkg.exists():
         try:
@@ -38,7 +41,7 @@ def get_current_version() -> str:
                 return str(data["version"])
         except Exception:
             pass
-    return os.environ.get("ECHOHIVE_VERSION", "1.2.1")
+    return "1.3.0"
 
 
 def is_git_workspace() -> bool:

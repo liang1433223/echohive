@@ -68,7 +68,7 @@ async function ensureBackendRunning(): Promise<void> {
   if (await checkBackendHealth()) return
 
   const dataDir = path.join(app.getPath('userData'), 'data')
-  const env = { ...process.env, ECHOHIVE_DATA_DIR: dataDir }
+  const env = { ...process.env, ECHOHIVE_DATA_DIR: dataDir, ECHOHIVE_VERSION: app.getVersion() }
 
   if (app.isPackaged) {
     const binName = process.platform === 'win32' ? 'echohive-backend.exe' : 'echohive-backend'

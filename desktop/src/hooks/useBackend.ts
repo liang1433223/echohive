@@ -618,6 +618,17 @@ export function useBackend() {
       const res = await apiFetch<UpdateCheckResult>('/api/update/check')
       setUpdateInfo(res)
       return res
+    } catch (err) {
+      const fallback: UpdateCheckResult = {
+        ok: false,
+        current_version: '1.3.0',
+        latest_version: '1.3.0',
+        has_update: false,
+        mode: 'release',
+        error: `检查更新请求失败：${String(err)}`,
+      }
+      setUpdateInfo(fallback)
+      return fallback
     } finally {
       setCheckingUpdate(false)
     }
@@ -625,7 +636,17 @@ export function useBackend() {
 
   const applyUpdate = useCallback(async () => {
     setUpdateProgress({ status: 'starting', message: '正在连接 GitHub 开始更新...', progress: 0.05, done: false, error: '' })
-    return apiFetch('/api/update/apply', { method: 'POST' })
+    try {
+      return await apiFetch('/api/update/apply', { method: 'POST' })
+    } catch (err) {
+      setUpdateProgress({
+        status: 'error',
+        message: `启动更新失败：${String(err)}`,
+        progress: 0,
+        done: true,
+        error: String(err),
+      })
+    }
   }, [apiFetch])
 
   const activeWorkerCount = tasks.filter(
