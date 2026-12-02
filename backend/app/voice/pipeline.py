@@ -66,6 +66,7 @@ class VoicePipeline:
         # Full-duplex Call Mode & Barge-in + Streaming TTS Queue
         self._call_mode: bool = False
         self._barge_in_frames: List[np.ndarray] = []
+        self._speak_start_ts: float = 0.0
         self._speech_gen: int = 0
         self._tts_queue: Optional["asyncio.Queue[Tuple[int, Optional[str], Optional[str], Optional[float]]]"] = None
         self._tts_consumer_task: Optional[asyncio.Task] = None
@@ -230,6 +231,8 @@ class VoicePipeline:
 
                 cfg = self.config_manager.get()
                 if self._state != VoiceState.SPEAKING:
+                    self._speak_start_ts = time.monotonic()
+                    self._barge_in_frames = []
                     self._set_state(VoiceState.SPEAKING, {"text": text[:120], "call_mode": self._call_mode})
                 await asyncio.to_thread(self.tts_engine.speak, text, cfg.tts, voice_id, speed)
             except asyncio.CancelledError:
@@ -516,18 +519,25 @@ class VoicePipeline:
             asyncio.run_coroutine_threadsafe(coro, self._loop)
 
     @staticmethod
-    def _apply_far_field_gain(chunk: np.ndarray, manual_gain: float, agc_enabled: bool) -> np.ndarray:
-        """Apply manual gain and gentle far-field AGC so distant speech triggers wake-word & ASR reliably."""
+    def _apply_far_field_gain(chunk: np.ndarray, manual_gain: float, agc_enabled: bool) -> Tuple[np.ndarray, np.ndarray]:
+        """Return (pre_agc_chunk, agc_chunk).
+
+        - pre_agc_chunk: manual gain only, used for level meter / VAD / Call-Mode barge-in
+          so AGC never inflates quiet room noise above VAD or barge-in thresholds.
+        - agc_chunk: gentle far-field AGC applied for KWS wake-word spotting & ASR accuracy.
+        """
         if chunk.size == 0:
-            return chunk
-        boosted = chunk * float(max(0.5, min(5.0, manual_gain)))
-        if agc_enabled:
-            rms = float(np.sqrt(np.mean(boosted * boosted)))
-            # Boost quiet distant speech (above noise floor 0.0025, below normal speech 0.065)
-            if 0.0025 <= rms < 0.065:
-                dynamic_gain = min(4.0, 0.075 / max(rms, 1e-5))
-                boosted = boosted * dynamic_gain
-        return np.clip(boosted, -0.98, 0.98).astype(np.float32)
+            return chunk, chunk
+        pre_agc = np.clip(chunk * float(max(0.5, min(5.0, manual_gain))), -0.98, 0.98).astype(np.float32)
+        if not agc_enabled:
+            return pre_agc, pre_agc
+        rms = float(np.sqrt(np.mean(pre_agc * pre_agc)))
+        # Boost quiet distant speech (above noise floor 0.004, below normal speech 0.065)
+        if 0.004 <= rms < 0.065:
+            dynamic_gain = min(3.5, 0.075 / max(rms, 1e-5))
+            agc_chunk = np.clip(pre_agc * dynamic_gain, -0.98, 0.98).astype(np.float32)
+            return pre_agc, agc_chunk
+        return pre_agc, pre_agc
 
     def _audio_loop(self) -> None:
         last_level_emit = 0.0
@@ -538,22 +548,25 @@ class VoicePipeline:
                 continue
 
             cfg = self.config_manager.get()
-            chunk = self._apply_far_field_gain(chunk, cfg.wake.mic_gain, cfg.wake.auto_gain_control)
+            pre_agc_chunk, agc_chunk = self._apply_far_field_gain(
+                chunk, cfg.wake.mic_gain, cfg.wake.auto_gain_control
+            )
 
-            rms = float(np.sqrt(np.mean(chunk * chunk)))
+            # Use pre-AGC RMS for UI meter, VAD silence detection, and Call-Mode barge-in
+            rms = float(np.sqrt(np.mean(pre_agc_chunk * pre_agc_chunk)))
             now = time.monotonic()
             if now - last_level_emit >= 0.08:
                 last_level_emit = now
                 self._schedule(self.on_audio_level(min(1.0, rms * 10.0)))
 
             if self._test_capture_active:
-                self._test_capture_chunks.append(chunk)
+                self._test_capture_chunks.append(agc_chunk)
                 continue
 
             if self._state == VoiceState.SPEAKING:
-                # 1) Wake word ALWAYS interrupts speech immediately regardless of volume
+                # 1) Wake word ALWAYS interrupts speech immediately and enters listening
                 if cfg.wake.enabled and self.wake_engine.is_ready:
-                    matched_while_speaking = self.wake_engine.accept_audio(chunk, self.SAMPLE_RATE)
+                    matched_while_speaking = self.wake_engine.accept_audio(agc_chunk, self.SAMPLE_RATE)
                     if matched_while_speaking:
                         logger.info("Wake word '%s' interrupted speaking!", matched_while_speaking)
                         self.interrupt_speaking()
@@ -561,11 +574,21 @@ class VoicePipeline:
                         self._schedule(self.on_wake_detected(matched_while_speaking))
                         continue
 
-                # 2) Full-duplex Voice Barge-in: detect sustained user voice (>= 200ms) to interrupt TTS
-                if cfg.asr.barge_in_enabled and rms >= cfg.asr.barge_in_energy_threshold:
-                    self._barge_in_frames.append(chunk)
+                # 2) Energy-based Voice Barge-in ONLY runs in active Call Mode!
+                # In normal standby mode, the assistant stays strictly in standby until woken by wake-word.
+                if (
+                    self._call_mode
+                    and cfg.asr.barge_in_enabled
+                    and (now - self._speak_start_ts >= 0.4)
+                    and rms >= cfg.asr.barge_in_energy_threshold
+                ):
+                    self._barge_in_frames.append(agc_chunk)
                     if len(self._barge_in_frames) >= 2:  # ~200ms sustained voice
-                        logger.info("Barge-in detected (rms=%.4f >= %.4f), interrupting TTS", rms, cfg.asr.barge_in_energy_threshold)
+                        logger.info(
+                            "Call-mode barge-in detected (rms=%.4f >= %.4f), interrupting TTS",
+                            rms,
+                            cfg.asr.barge_in_energy_threshold,
+                        )
                         captured = list(self._barge_in_frames)
                         self.interrupt_speaking()
                         self._begin_recording_unlocked(initial_chunks=captured, mode="barge_in")
@@ -574,14 +597,14 @@ class VoicePipeline:
                 continue
 
             if self._state in (VoiceState.LISTENING_WAKE, VoiceState.IDLE) and cfg.wake.enabled and self.wake_engine.is_ready:
-                matched = self.wake_engine.accept_audio(chunk, self.SAMPLE_RATE)
+                matched = self.wake_engine.accept_audio(agc_chunk, self.SAMPLE_RATE)
                 if matched:
                     logger.info("Wake word detected: %s", matched)
                     self.trigger_wake(matched)
                 continue
 
             if self._state == VoiceState.RECORDING:
-                self._recording_chunks.append(chunk)
+                self._recording_chunks.append(agc_chunk)
                 if rms >= cfg.asr.vad_energy_threshold:
                     self._has_speech = True
                     self._last_speech_ts = now

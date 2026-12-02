@@ -384,3 +384,17 @@ async def test_streaming_process_handles_over_64kb_line(tmp_path: Path):
     )
     assert result.startswith("OK_")
     assert len(result) == 130003
+
+
+def test_standby_far_field_gain_separation():
+    import numpy as np
+    from app.voice.pipeline import VoicePipeline
+
+    # Quiet distant speech (~0.008 RMS)
+    quiet = np.full(1600, 0.008, dtype=np.float32)
+    pre_agc, agc = VoicePipeline._apply_far_field_gain(quiet, manual_gain=1.0, agc_enabled=True)
+    pre_rms = float(np.sqrt(np.mean(pre_agc * pre_agc)))
+    agc_rms = float(np.sqrt(np.mean(agc * agc)))
+    # pre_agc stays at original level (won't falsely trigger VAD/barge-in), while agc boosts for KWS/ASR
+    assert pre_rms < 0.015
+    assert agc_rms > pre_rms * 2.0
