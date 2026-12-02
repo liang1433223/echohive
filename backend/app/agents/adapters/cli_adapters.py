@@ -33,6 +33,25 @@ def _resolve_executable(cmd: str) -> str:
     return cmd
 
 
+async def _iter_lines_unbounded(stream: asyncio.StreamReader):
+    """Read newline-delimited bytes without asyncio StreamReader's 64 KiB limit."""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            if buf:
+                yield bytes(buf)
+            break
+        buf.extend(chunk)
+        while True:
+            idx = buf.find(b"\n")
+            if idx == -1:
+                break
+            line = bytes(buf[: idx + 1])
+            del buf[: idx + 1]
+            yield line
+
+
 async def _run_streaming_process(
     args: List[str],
     cwd: str,
@@ -49,9 +68,11 @@ async def _run_streaming_process(
     proc = await asyncio.create_subprocess_exec(
         *args,
         cwd=work_dir,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         env=env,
+        limit=16 * 1024 * 1024,
     )
 
     output_lines: List[str] = []
@@ -72,10 +93,7 @@ async def _run_streaming_process(
     cancel_watcher = asyncio.create_task(watch_cancel())
     try:
         assert proc.stdout is not None
-        while True:
-            raw_line = await proc.stdout.readline()
-            if not raw_line:
-                break
+        async for raw_line in _iter_lines_unbounded(proc.stdout):
             line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
             if not line:
                 continue
@@ -203,6 +221,18 @@ class ClaudeCodeAdapter(WorkerAdapter):
     ) -> str:
         exe = _resolve_executable(adapter_cfg.command or "claude")
         extra = list(adapter_cfg.extra_args or [])
+        if adapter_cfg.auto_approve:
+            has_perm = any(
+                a in ("--dangerously-skip-permissions", "--permission-mode")
+                or a.startswith("--permission-mode=")
+                for a in extra
+            )
+            if not has_perm:
+                is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+                if not is_root:
+                    extra.append("--dangerously-skip-permissions")
+                else:
+                    extra.extend(["--permission-mode", "acceptEdits"])
         use_stream_json = "--output-format" in extra and "stream-json" in extra
         args = [exe, "-p", task.instruction, *extra]
         await on_progress("正在启动 Claude Code 工作智能体...")
@@ -232,6 +262,13 @@ class CodexCliAdapter(WorkerAdapter):
     ) -> str:
         exe = _resolve_executable(adapter_cfg.command or "codex")
         extra = list(adapter_cfg.extra_args or ["exec"])
+        if adapter_cfg.auto_approve:
+            has_perm = any(
+                a in ("--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--ask-for-approval", "-a")
+                for a in extra
+            )
+            if not has_perm:
+                extra.append("--full-auto")
         args = [exe, *extra, task.instruction]
         await on_progress("正在启动 Codex CLI 工作智能体...")
         await on_log(f"[启动] Codex CLI (工作目录: {task.workspace or '默认'})")
@@ -259,6 +296,14 @@ class GeminiCliAdapter(WorkerAdapter):
     ) -> str:
         exe = _resolve_executable(adapter_cfg.command or "gemini")
         extra = list(adapter_cfg.extra_args or [])
+        if adapter_cfg.auto_approve:
+            has_perm = any(
+                a in ("-y", "--yolo", "--approval-mode")
+                or a.startswith("--approval-mode=")
+                for a in extra
+            )
+            if not has_perm:
+                extra.append("--yolo")
         args = [exe, "-p", task.instruction, *extra]
         await on_progress("正在启动 Gemini CLI 工作智能体...")
         await on_log(f"[启动] Gemini CLI (工作目录: {task.workspace or '默认'})")

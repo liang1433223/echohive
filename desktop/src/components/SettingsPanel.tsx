@@ -615,6 +615,26 @@ export const SettingsPanel: React.FC<Props> = ({
                     检测
                   </button>
                 </div>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={ad.auto_approve ?? true}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        workers: {
+                          ...draft.workers,
+                          adapters: {
+                            ...draft.workers.adapters,
+                            [key]: { ...ad, auto_approve: e.target.checked },
+                          },
+                        },
+                      })
+                    }
+                    className="accent-amber-500"
+                  />
+                  非交互自动授权文件读写与命令（避免后台权限拦截）
+                </label>
                 {res && (
                   <div
                     className={`text-[11px] flex items-center gap-1 ${

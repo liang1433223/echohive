@@ -356,3 +356,31 @@ async def test_streaming_orchestrator_emits_sentences(tmp_path: Path):
     assert reply.content
     assert len(tokens) >= 1
     assert len(sentences) >= 1
+
+
+@pytest.mark.asyncio
+async def test_streaming_process_handles_over_64kb_line(tmp_path: Path):
+    import sys
+    from app.agents.adapters.cli_adapters import _run_streaming_process
+
+    logs = []
+    progress = []
+
+    async def on_log(line: str):
+        logs.append(line)
+
+    async def on_progress(summary: str):
+        progress.append(summary)
+
+    # Emit a single stdout line > 120 KiB (well above asyncio's default 64 KiB StreamReader limit)
+    script = "import json; print(json.dumps({'type':'result','result':'OK_' + 'x'*130000}))"
+    result = await _run_streaming_process(
+        args=[sys.executable, "-c", script],
+        cwd=str(tmp_path),
+        on_log=on_log,
+        on_progress=on_progress,
+        cancel_event=asyncio.Event(),
+        parse_claude_stream_json=True,
+    )
+    assert result.startswith("OK_")
+    assert len(result) == 130003

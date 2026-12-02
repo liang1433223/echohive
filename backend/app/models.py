@@ -100,6 +100,7 @@ class WorkerAdapterConfig(BaseModel):
     endpoint: str = ""
     api_key: str = ""
     model: str = ""
+    auto_approve: bool = True
 
 
 class WorkersConfig(BaseModel):

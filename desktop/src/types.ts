@@ -76,6 +76,7 @@ export interface AppConfig {
         endpoint: string
         api_key: string
         model: string
+        auto_approve?: boolean
       }
     >
   }
