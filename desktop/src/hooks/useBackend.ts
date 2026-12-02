@@ -61,6 +61,7 @@ export function useBackend() {
   const [audioLevel, setAudioLevel] = useState(0)
   const [lastWakePhrase, setLastWakePhrase] = useState('')
   const [sendingChat, setSendingChat] = useState(false)
+  const [streamingReply, setStreamingReply] = useState('')
 
   const wsRef = useRef<WebSocket | null>(null)
   const activeConvRef = useRef<string>('default')
@@ -155,7 +156,17 @@ export function useBackend() {
           if (evt.type === 'init_snapshot' && p.voice) {
             setVoiceStatus(p.voice as VoiceStatusSnapshot)
           } else if (evt.type === 'voice_state') {
-            setVoiceStatus((prev) => ({ ...prev, state: p.state as VoiceState }))
+            setVoiceStatus((prev) => ({
+              ...prev,
+              state: p.state as VoiceState,
+              call_mode: typeof p.call_mode === 'boolean' ? p.call_mode : prev.call_mode,
+            }))
+          } else if (evt.type === 'chat_stream_delta') {
+            if (!p.conversation_id || p.conversation_id === activeConvRef.current) {
+              setStreamingReply((prev) => prev + String(p.delta || ''))
+            }
+          } else if (evt.type === 'chat_stream_done') {
+            setStreamingReply('')
           } else if (evt.type === 'voice_reloaded') {
             setVoiceStatus(p as unknown as VoiceStatusSnapshot)
             apiFetch<VoiceProfile[]>('/api/voice/voices').then(setVoices).catch(() => {})
@@ -391,6 +402,16 @@ export function useBackend() {
     [apiFetch]
   )
   const stopSpeaking = useCallback(() => apiFetch('/api/voice/stop', { method: 'POST' }), [apiFetch])
+  const startCallMode = useCallback(async () => {
+    const vst = await apiFetch<VoiceStatusSnapshot>('/api/voice/call/start', { method: 'POST' })
+    setVoiceStatus(vst)
+    return vst
+  }, [apiFetch])
+  const stopCallMode = useCallback(async () => {
+    const vst = await apiFetch<VoiceStatusSnapshot>('/api/voice/call/stop', { method: 'POST' })
+    setVoiceStatus(vst)
+    return vst
+  }, [apiFetch])
   const testMic = useCallback(
     (durationSec = 3) =>
       apiFetch<MicTestResult>('/api/voice/test-mic', {
@@ -676,6 +697,7 @@ export function useBackend() {
     audioLevel,
     lastWakePhrase,
     sendingChat,
+    streamingReply,
     activeWorkerCount,
     refreshAll,
     selectConversation,
@@ -696,6 +718,8 @@ export function useBackend() {
     stopPtt,
     speakText,
     stopSpeaking,
+    startCallMode,
+    stopCallMode,
     testMic,
     playbackMicTest,
     downloadModel,

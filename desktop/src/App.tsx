@@ -137,7 +137,7 @@ export const App: React.FC = () => {
           <div className="p-2.5 rounded-xl bg-surface-950/80 border border-slate-800 text-[11px] space-y-1.5">
             <div className="flex items-center justify-between gap-1">
               <span className="text-slate-300 font-medium">
-                版本 v{backend.updateInfo?.current_version || '1.3.1'}
+                版本 v{backend.updateInfo?.current_version || '1.4.0'}
               </span>
               <button
                 type="button"
@@ -269,6 +269,7 @@ export const App: React.FC = () => {
             conversations={backend.conversations}
             activeConversationId={backend.activeConversationId}
             messages={backend.messages}
+            streamingReply={backend.streamingReply}
             voiceStatus={backend.voiceStatus}
             audioLevel={backend.audioLevel}
             sending={backend.sendingChat}
@@ -279,6 +280,8 @@ export const App: React.FC = () => {
             onSend={backend.sendChat}
             onClear={backend.clearHistory}
             onWake={backend.triggerWake}
+            onStartCall={backend.startCallMode}
+            onStopCall={backend.stopCallMode}
             onStartPtt={backend.startPtt}
             onStopPtt={backend.stopPtt}
             onSpeak={(t) => backend.speakText(t)}

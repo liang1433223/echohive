@@ -328,3 +328,31 @@ async def test_pipeline_hitl_approval_scheduler_and_streaming_tts(tmp_path: Path
     orch = OrchestratorAgent(config_manager=cfg_mgr, memory_store=mem_store, worker_manager=wm)
     await orch.handle_user_message("我平时喜欢用深色极简风格的界面设计", source="text")
     assert any("深色极简风格" in m.content for m in mem_store.list_memories())
+
+
+@pytest.mark.asyncio
+async def test_streaming_orchestrator_emits_sentences(tmp_path: Path):
+    cfg_mgr = ConfigManager(path=tmp_path / "config.json")
+    mem_store = MemoryStore(db_path=tmp_path / "stream.db")
+
+    async def on_event(etype, payload):
+        pass
+
+    wm = WorkerManager(config_manager=cfg_mgr, on_event=on_event, memory_store=mem_store)
+    orch = OrchestratorAgent(config_manager=cfg_mgr, memory_store=mem_store, worker_manager=wm)
+
+    tokens = []
+    sentences = []
+
+    async def on_tok(t: str):
+        tokens.append(t)
+
+    async def on_sent(s: str):
+        sentences.append(s)
+
+    _, reply = await orch.handle_user_message_streaming(
+        "查看当前后台任务进度", source="voice", on_token=on_tok, on_sentence=on_sent
+    )
+    assert reply.content
+    assert len(tokens) >= 1
+    assert len(sentences) >= 1

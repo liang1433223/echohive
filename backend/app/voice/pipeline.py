@@ -5,7 +5,7 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, Callable, Coroutine, Dict, List, Optional
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -63,6 +63,12 @@ class VoicePipeline:
         self._test_capture_active: bool = False
         self._test_capture_chunks: List[np.ndarray] = []
         self._last_test_audio: Optional[np.ndarray] = None
+        # Full-duplex Call Mode & Barge-in + Streaming TTS Queue
+        self._call_mode: bool = False
+        self._barge_in_frames: List[np.ndarray] = []
+        self._speech_gen: int = 0
+        self._tts_queue: Optional["asyncio.Queue[Tuple[int, Optional[str], Optional[str], Optional[float]]]"] = None
+        self._tts_consumer_task: Optional[asyncio.Task] = None
 
     @property
     def state(self) -> VoiceState:
@@ -80,6 +86,7 @@ class VoicePipeline:
             "mic_error": self._mic_error,
             "mic_device_name": self._active_device_name,
             "mic_sample_rate": self._active_sample_rate,
+            "call_mode": self._call_mode,
         }
 
     def list_input_devices(self) -> List[Dict[str, Any]]:
@@ -113,6 +120,8 @@ class VoicePipeline:
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+        self._tts_queue = asyncio.Queue()
+        self._tts_consumer_task = loop.create_task(self._tts_consumer_loop(), name="tts-stream-consumer")
         self.reload_engines()
         self._running = True
         self._start_mic_stream()
@@ -121,10 +130,106 @@ class VoicePipeline:
 
     def stop(self) -> None:
         self._running = False
-        self.tts_engine.stop()
+        self._call_mode = False
+        self.interrupt_speaking()
+        if self._tts_consumer_task and not self._tts_consumer_task.done():
+            self._tts_consumer_task.cancel()
         self._stop_mic_stream()
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
+
+    def start_call_mode(self) -> Dict[str, Any]:
+        """Enter continuous full-duplex call mode (auto-listen after speaking + barge-in interruption)."""
+        self._call_mode = True
+        self.interrupt_speaking()
+        self._begin_recording_unlocked(initial_chunks=[], mode="call_mode")
+        return self.status_snapshot()
+
+    def stop_call_mode(self) -> Dict[str, Any]:
+        """Hang up call mode and return to wake-word standby."""
+        self._call_mode = False
+        self.interrupt_speaking()
+        self._recording_chunks = []
+        self._barge_in_frames = []
+        cfg = self.config_manager.get()
+        next_state = VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE
+        self._set_state(next_state, {"call_mode": False})
+        return self.status_snapshot()
+
+    def interrupt_speaking(self) -> int:
+        """Immediately stop TTS playback and discard any queued sentences (Barge-in)."""
+        self._speech_gen += 1
+        self.tts_engine.stop()
+        if self._tts_queue is not None:
+            while not self._tts_queue.empty():
+                try:
+                    self._tts_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+        return self._speech_gen
+
+    def current_speech_generation(self) -> int:
+        return self._speech_gen
+
+    async def enqueue_speech_sentence(
+        self,
+        text: str,
+        gen: Optional[int] = None,
+        voice_id: Optional[str] = None,
+        speed: Optional[float] = None,
+    ) -> None:
+        clean = text.strip()
+        if not clean or self._tts_queue is None:
+            return
+        use_gen = self._speech_gen if gen is None else gen
+        if use_gen != self._speech_gen:
+            return
+        await self._tts_queue.put((use_gen, clean, voice_id, speed))
+
+    async def finish_streaming_speech(self, gen: int) -> None:
+        if self._tts_queue is None or gen != self._speech_gen:
+            return
+        await self._tts_queue.put((gen, None, None, None))
+
+    def _begin_recording_unlocked(self, initial_chunks: List[np.ndarray], mode: str = "wake") -> None:
+        self._manual_recording = False
+        self._recording_chunks = list(initial_chunks)
+        self._record_start_ts = time.monotonic()
+        self._last_speech_ts = self._record_start_ts
+        self._has_speech = len(initial_chunks) > 0
+        self._barge_in_frames = []
+        self._set_state(VoiceState.RECORDING, {"mode": mode, "call_mode": self._call_mode})
+
+    async def _tts_consumer_loop(self) -> None:
+        assert self._tts_queue is not None
+        while True:
+            try:
+                gen, text, voice_id, speed = await self._tts_queue.get()
+                if gen != self._speech_gen:
+                    continue
+                if text is None:
+                    # End-of-turn marker: transition smoothly back to listening
+                    if self._state == VoiceState.SPEAKING and gen == self._speech_gen:
+                        if self._call_mode:
+                            self._begin_recording_unlocked(initial_chunks=[], mode="call_mode")
+                        else:
+                            cfg = self.config_manager.get()
+                            prev = (
+                                VoiceState.LISTENING_WAKE
+                                if (cfg.wake.enabled and self.wake_engine.is_ready)
+                                else VoiceState.IDLE
+                            )
+                            self._set_state(prev, {"call_mode": False})
+                    continue
+
+                cfg = self.config_manager.get()
+                if self._state != VoiceState.SPEAKING:
+                    self._set_state(VoiceState.SPEAKING, {"text": text[:120], "call_mode": self._call_mode})
+                await asyncio.to_thread(self.tts_engine.speak, text, cfg.tts, voice_id, speed)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("TTS stream consumer error")
 
     def reload_engines(self) -> Dict[str, Any]:
         cfg = self.config_manager.get()
@@ -382,6 +487,11 @@ class VoicePipeline:
         return True
 
     async def speak_async(self, text: str, voice_id: Optional[str] = None, speed: Optional[float] = None) -> None:
+        if self._tts_queue is not None:
+            gen = self._speech_gen
+            await self.enqueue_speech_sentence(text, gen=gen, voice_id=voice_id, speed=speed)
+            await self.finish_streaming_speech(gen)
+            return
         cfg = self.config_manager.get()
         prev_state = VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE
         self._set_state(VoiceState.SPEAKING, {"text": text[:120]})
@@ -419,6 +529,19 @@ class VoicePipeline:
 
             cfg = self.config_manager.get()
 
+            if self._state == VoiceState.SPEAKING:
+                # Full-duplex Barge-in: detect sustained user voice while speaking and interrupt TTS cleanly
+                if cfg.asr.barge_in_enabled and rms >= cfg.asr.barge_in_energy_threshold:
+                    self._barge_in_frames.append(chunk)
+                    if len(self._barge_in_frames) >= 3:  # ~300ms sustained voice prevents false clicks
+                        logger.info("Barge-in detected (rms=%.4f), interrupting TTS", rms)
+                        captured = list(self._barge_in_frames)
+                        self.interrupt_speaking()
+                        self._begin_recording_unlocked(initial_chunks=captured, mode="barge_in")
+                else:
+                    self._barge_in_frames.clear()
+                continue
+
             if self._state in (VoiceState.LISTENING_WAKE, VoiceState.IDLE) and cfg.wake.enabled and self.wake_engine.is_ready:
                 matched = self.wake_engine.accept_audio(chunk, self.SAMPLE_RATE)
                 if matched:
@@ -438,11 +561,15 @@ class VoicePipeline:
                 if not self._manual_recording:
                     if (self._has_speech and silence >= cfg.asr.silence_duration_sec) or elapsed >= cfg.asr.max_record_sec:
                         self._finish_recording()
-                    elif not self._has_speech and elapsed >= 6.0:
-                        # No speech after wake word -> return to wake listening
+                    elif not self._has_speech and elapsed >= (12.0 if self._call_mode else 6.0):
+                        # In call mode keep listening gently; outside call mode return to wake standby
                         self._recording_chunks = []
-                        next_state = VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE
-                        self._set_state(next_state)
+                        if self._call_mode:
+                            self._record_start_ts = now
+                            self._last_speech_ts = now
+                        else:
+                            next_state = VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE
+                            self._set_state(next_state)
 
     def _finish_recording(self) -> None:
         chunks = self._recording_chunks
@@ -453,11 +580,14 @@ class VoicePipeline:
             return
 
         audio = np.concatenate(chunks, axis=0)
-        self._set_state(VoiceState.TRANSCRIBING)
+        self._set_state(VoiceState.TRANSCRIBING, {"call_mode": self._call_mode})
         text = self.asr_engine.transcribe(audio, self.SAMPLE_RATE)
         if text:
-            self._set_state(VoiceState.THINKING, {"transcript": text})
+            self._set_state(VoiceState.THINKING, {"transcript": text, "call_mode": self._call_mode})
             self._schedule(self.on_transcript(text))
         else:
-            cfg = self.config_manager.get()
-            self._set_state(VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE)
+            if self._call_mode:
+                self._begin_recording_unlocked(initial_chunks=[], mode="call_mode")
+            else:
+                cfg = self.config_manager.get()
+                self._set_state(VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE)

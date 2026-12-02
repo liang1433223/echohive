@@ -3,14 +3,18 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
 
 import httpx
 
 from ..config import ConfigManager
 from ..memory.store import MemoryStore
 from ..models import ChatMessage, CreateScheduleRequest, PipelineStepSpec
+from ..voice.tts import split_sentences_for_streaming
 from .worker_manager import WorkerManager
+
+TokenCb = Callable[[str], Coroutine[Any, Any, None]]
+SentenceCb = Callable[[str], Coroutine[Any, Any, None]]
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +264,188 @@ class OrchestratorAgent:
         except Exception:
             pass
         return user_msg, assistant_msg
+
+    async def handle_user_message_streaming(
+        self,
+        user_text: str,
+        source: str = "text",
+        conversation_id: Optional[str] = None,
+        on_token: Optional[TokenCb] = None,
+        on_sentence: Optional[SentenceCb] = None,
+    ) -> Tuple[ChatMessage, ChatMessage]:
+        """Stream LLM tokens live and emit sentence chunks immediately for ultra-low-latency TTS."""
+        cid = self.memory_store.ensure_conversation(conversation_id)
+        user_msg = self.memory_store.add_message("user", user_text, source=source, conversation_id=cid)
+        cfg = self.config_manager.get()
+        system_prompt = self._build_system_prompt(user_text)
+        provider = cfg.orchestrator.provider
+
+        if provider != "ollama" and not cfg.orchestrator.api_key.strip():
+            reply_text = await self._handle_local_fallback(user_text)
+            if on_token:
+                await on_token(reply_text)
+            if on_sentence:
+                for sent in split_sentences_for_streaming(reply_text):
+                    await on_sentence(sent)
+        elif provider == "anthropic":
+            try:
+                reply_text = await self._call_anthropic(system_prompt, conversation_id=cid)
+            except Exception as exc:
+                logger.exception("Anthropic call failed")
+                reply_text = f"主对话模型请求失败（{exc}）。"
+            if on_token:
+                await on_token(reply_text)
+            if on_sentence:
+                for sent in split_sentences_for_streaming(reply_text):
+                    await on_sentence(sent)
+        else:
+            try:
+                reply_text = await self._call_openai_compatible_stream(
+                    system_prompt,
+                    conversation_id=cid,
+                    on_token=on_token,
+                    on_sentence=on_sentence,
+                )
+            except Exception as exc:
+                logger.exception("Orchestrator streaming LLM call failed")
+                reply_text = f"主对话模型请求失败（{exc}）。"
+                if on_sentence:
+                    await on_sentence(reply_text)
+
+        assistant_msg = self.memory_store.add_message("assistant", reply_text, source=source, conversation_id=cid)
+        try:
+            self._auto_extract_memories(user_text)
+        except Exception:
+            pass
+        return user_msg, assistant_msg
+
+    async def _call_openai_compatible_stream(
+        self,
+        system_prompt: str,
+        conversation_id: Optional[str] = None,
+        on_token: Optional[TokenCb] = None,
+        on_sentence: Optional[SentenceCb] = None,
+    ) -> str:
+        cfg = self.config_manager.get().orchestrator
+        history = self.memory_store.list_messages(limit=cfg.max_history_turns, conversation_id=conversation_id)
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for m in history:
+            if m.role in ("user", "assistant"):
+                messages.append({"role": m.role, "content": m.content})
+
+        base = cfg.api_base.rstrip("/")
+        url = f"{base}/chat/completions" if not base.endswith("/chat/completions") else base
+        headers = {"Content-Type": "application/json"}
+        if cfg.api_key:
+            headers["Authorization"] = f"Bearer {cfg.api_key}"
+
+        sentence_punct = set("。！？；!?\n")
+
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for _ in range(4):
+                payload: Dict[str, Any] = {
+                    "model": cfg.model,
+                    "messages": messages,
+                    "temperature": cfg.temperature,
+                    "tools": self._all_openai_tools(),
+                    "tool_choice": "auto",
+                    "stream": True,
+                }
+                full_content = ""
+                sent_buf = ""
+                tool_calls_map: Dict[int, Dict[str, Any]] = {}
+
+                async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                    resp.raise_for_status()
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+
+                        usage = chunk.get("usage")
+                        if usage:
+                            self.memory_store.record_usage(
+                                role_type="orchestrator",
+                                source_name=cfg.model or cfg.provider,
+                                input_tokens=int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
+                                output_tokens=int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
+                                total_tokens=int(usage.get("total_tokens") or 0),
+                            )
+
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+
+                        # Streamed content tokens
+                        token = delta.get("content")
+                        if token:
+                            full_content += token
+                            sent_buf += token
+                            if on_token:
+                                await on_token(token)
+                            # Flush sentence immediately on punctuation for snappy TTS
+                            if on_sentence and len(sent_buf) >= 6 and any(ch in sentence_punct for ch in token):
+                                parts = re.split(r"(?<=[。！？；!?\n])", sent_buf)
+                                if len(parts) > 1:
+                                    for p in parts[:-1]:
+                                        if p.strip():
+                                            await on_sentence(p.strip())
+                                    sent_buf = parts[-1]
+
+                        # Streamed tool_calls deltas
+                        for tc in delta.get("tool_calls") or []:
+                            idx = int(tc.get("index", 0))
+                            entry = tool_calls_map.setdefault(
+                                idx,
+                                {"id": tc.get("id") or f"call_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tc.get("id"):
+                                entry["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                entry["function"]["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                entry["function"]["arguments"] += fn["arguments"]
+
+                if not tool_calls_map:
+                    if on_sentence and sent_buf.strip():
+                        await on_sentence(sent_buf.strip())
+                    return full_content.strip() or "好的，我收到了。"
+
+                # Execute streamed tool calls and continue loop
+                ordered_calls = [tool_calls_map[k] for k in sorted(tool_calls_map.keys())]
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": full_content or None,
+                        "tool_calls": ordered_calls,
+                    }
+                )
+                for tc in ordered_calls:
+                    fn = tc.get("function", {})
+                    fn_name = fn.get("name", "")
+                    try:
+                        fn_args = json.loads(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        fn_args = {}
+                    result_str = await self._execute_tool(fn_name, fn_args)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", "call_1"),
+                            "content": result_str,
+                        }
+                    )
+        return "已完成调度处理。"
 
     def _build_system_prompt(self, current_query: str) -> str:
         cfg = self.config_manager.get()

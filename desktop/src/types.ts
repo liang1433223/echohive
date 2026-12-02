@@ -296,6 +296,7 @@ export interface VoiceStatusSnapshot {
   tts_sherpa_ready: boolean
   mic_running: boolean
   mic_error: string
+  call_mode?: boolean
 }
 
 declare global {

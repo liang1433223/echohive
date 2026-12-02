@@ -187,16 +187,36 @@ async def _on_wake_detected(phrase: str) -> None:
 
 
 async def _on_voice_transcript(text: str) -> None:
-    user_msg, assistant_msg = await orchestrator.handle_user_message(
-        text, source="voice", conversation_id=active_conversation_id
+    cfg = config_manager.get()
+    should_speak = cfg.tts.auto_speak
+    speech_gen = voice_pipeline.current_speech_generation()
+    stream_id = f"stream-{int(time.time() * 1000)}"
+
+    async def on_token(delta: str) -> None:
+        await hub.broadcast(
+            "chat_stream_delta",
+            {"stream_id": stream_id, "conversation_id": active_conversation_id, "delta": delta},
+        )
+
+    async def on_sentence(sentence: str) -> None:
+        if should_speak:
+            await voice_pipeline.enqueue_speech_sentence(sentence, gen=speech_gen)
+
+    user_msg, assistant_msg = await orchestrator.handle_user_message_streaming(
+        text,
+        source="voice",
+        conversation_id=active_conversation_id,
+        on_token=on_token,
+        on_sentence=on_sentence if should_speak else None,
     )
+    await hub.broadcast("chat_stream_done", {"stream_id": stream_id})
     await hub.broadcast("chat_message", user_msg.model_dump())
     await hub.broadcast("chat_message", assistant_msg.model_dump())
     await hub.broadcast("conversations_updated", {})
     await hub.broadcast("usage_updated", memory_store.get_usage_summary())
-    cfg = config_manager.get()
-    if cfg.tts.auto_speak:
-        await voice_pipeline.speak_async(assistant_msg.content)
+
+    if should_speak:
+        await voice_pipeline.finish_streaming_speech(speech_gen)
     else:
         voice_pipeline.reload_engines()
 
@@ -515,18 +535,34 @@ async def post_chat(req: ChatRequest):
         raise HTTPException(status_code=400, detail="消息不能为空")
     cid = memory_store.ensure_conversation(req.conversation_id or active_conversation_id)
     active_conversation_id = cid
-    user_msg, assistant_msg = await orchestrator.handle_user_message(
-        req.text, source=req.source, conversation_id=cid
+
+    cfg = config_manager.get()
+    should_speak = req.speak_reply if req.speak_reply is not None else (cfg.tts.auto_speak and req.source == "voice")
+    speech_gen = voice_pipeline.interrupt_speaking() if should_speak else voice_pipeline.current_speech_generation()
+    stream_id = f"stream-{int(time.time() * 1000)}"
+
+    async def on_token(delta: str) -> None:
+        await hub.broadcast("chat_stream_delta", {"stream_id": stream_id, "conversation_id": cid, "delta": delta})
+
+    async def on_sentence(sentence: str) -> None:
+        if should_speak:
+            await voice_pipeline.enqueue_speech_sentence(sentence, gen=speech_gen)
+
+    user_msg, assistant_msg = await orchestrator.handle_user_message_streaming(
+        req.text,
+        source=req.source,
+        conversation_id=cid,
+        on_token=on_token,
+        on_sentence=on_sentence if should_speak else None,
     )
+    await hub.broadcast("chat_stream_done", {"stream_id": stream_id})
     await hub.broadcast("chat_message", user_msg.model_dump())
     await hub.broadcast("chat_message", assistant_msg.model_dump())
     await hub.broadcast("conversations_updated", {"active_id": active_conversation_id})
     await hub.broadcast("usage_updated", memory_store.get_usage_summary())
 
-    cfg = config_manager.get()
-    should_speak = req.speak_reply if req.speak_reply is not None else (cfg.tts.auto_speak and req.source == "voice")
     if should_speak:
-        asyncio.create_task(voice_pipeline.speak_async(assistant_msg.content))
+        await voice_pipeline.finish_streaming_speech(speech_gen)
 
     return {"user": user_msg.model_dump(), "assistant": assistant_msg.model_dump()}
 
@@ -839,7 +875,23 @@ async def voice_speak(req: SpeakRequest):
 
 @app.post("/api/voice/stop")
 async def voice_stop():
-    voice_pipeline.tts_engine.stop()
+    voice_pipeline.interrupt_speaking()
+    return {"ok": True}
+
+
+@app.post("/api/voice/call/start")
+async def voice_call_start():
+    return voice_pipeline.start_call_mode()
+
+
+@app.post("/api/voice/call/stop")
+async def voice_call_stop():
+    return voice_pipeline.stop_call_mode()
+
+
+@app.post("/api/voice/interrupt")
+async def voice_interrupt():
+    voice_pipeline.interrupt_speaking()
     return {"ok": True}
 
 
