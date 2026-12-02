@@ -39,6 +39,8 @@ export interface AppConfig {
     vad_energy_threshold: number
     silence_duration_sec: number
     max_record_sec: number
+    barge_in_enabled?: boolean
+    barge_in_energy_threshold?: number
   }
   tts: {
     engine: string

@@ -41,7 +41,7 @@ def get_current_version() -> str:
                 return str(data["version"])
         except Exception:
             pass
-    return "1.4.0"
+    return "1.4.1"
 
 
 def is_git_workspace() -> bool:

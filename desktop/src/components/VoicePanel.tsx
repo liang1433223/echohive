@@ -282,6 +282,42 @@ export const VoicePanel: React.FC<Props> = ({
           </div>
         </div>
 
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1 border-t border-slate-800/80">
+          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.asr.barge_in_enabled ?? true}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  asr: { ...config.asr, barge_in_enabled: e.target.checked },
+                })
+              }
+              className="accent-emerald-500"
+            />
+            允许播报时直接开口打断 (Barge-in)
+          </label>
+          <label className="text-xs text-slate-300 space-y-1">
+            <span>
+              打断触发阈值 ({(config.asr.barge_in_energy_threshold ?? 0.022).toFixed(3)}，越小越灵敏)
+            </span>
+            <input
+              type="range"
+              min={0.01}
+              max={0.08}
+              step={0.002}
+              value={config.asr.barge_in_energy_threshold ?? 0.022}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  asr: { ...config.asr, barge_in_energy_threshold: parseFloat(e.target.value) },
+                })
+              }
+              className="w-full accent-emerald-500"
+            />
+          </label>
+        </div>
+
         {micTestResult && (
           <div
             className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${

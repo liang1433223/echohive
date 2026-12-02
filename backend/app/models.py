@@ -60,7 +60,7 @@ class AsrConfig(BaseModel):
     silence_duration_sec: float = 1.2
     max_record_sec: float = 20.0
     barge_in_enabled: bool = True
-    barge_in_energy_threshold: float = 0.045
+    barge_in_energy_threshold: float = 0.022
 
 
 class TtsConfig(BaseModel):

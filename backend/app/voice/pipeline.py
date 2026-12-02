@@ -157,15 +157,21 @@ class VoicePipeline:
         return self.status_snapshot()
 
     def interrupt_speaking(self) -> int:
-        """Immediately stop TTS playback and discard any queued sentences (Barge-in)."""
+        """Thread-safely stop TTS playback and discard any queued sentences (Barge-in)."""
         self._speech_gen += 1
         self.tts_engine.stop()
-        if self._tts_queue is not None:
-            while not self._tts_queue.empty():
-                try:
-                    self._tts_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+        if self._tts_queue is not None and self._loop is not None and self._loop.is_running():
+            def _drain():
+                assert self._tts_queue is not None
+                while not self._tts_queue.empty():
+                    try:
+                        self._tts_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+            try:
+                self._loop.call_soon_threadsafe(_drain)
+            except Exception:
+                pass
         return self._speech_gen
 
     def current_speech_generation(self) -> int:
@@ -530,11 +536,21 @@ class VoicePipeline:
             cfg = self.config_manager.get()
 
             if self._state == VoiceState.SPEAKING:
-                # Full-duplex Barge-in: detect sustained user voice while speaking and interrupt TTS cleanly
+                # 1) Wake word ALWAYS interrupts speech immediately regardless of volume
+                if cfg.wake.enabled and self.wake_engine.is_ready:
+                    matched_while_speaking = self.wake_engine.accept_audio(chunk, self.SAMPLE_RATE)
+                    if matched_while_speaking:
+                        logger.info("Wake word '%s' interrupted speaking!", matched_while_speaking)
+                        self.interrupt_speaking()
+                        self._begin_recording_unlocked(initial_chunks=[], mode="wake_barge_in")
+                        self._schedule(self.on_wake_detected(matched_while_speaking))
+                        continue
+
+                # 2) Full-duplex Voice Barge-in: detect sustained user voice (>= 200ms) to interrupt TTS
                 if cfg.asr.barge_in_enabled and rms >= cfg.asr.barge_in_energy_threshold:
                     self._barge_in_frames.append(chunk)
-                    if len(self._barge_in_frames) >= 3:  # ~300ms sustained voice prevents false clicks
-                        logger.info("Barge-in detected (rms=%.4f), interrupting TTS", rms)
+                    if len(self._barge_in_frames) >= 2:  # ~200ms sustained voice
+                        logger.info("Barge-in detected (rms=%.4f >= %.4f), interrupting TTS", rms, cfg.asr.barge_in_energy_threshold)
                         captured = list(self._barge_in_frames)
                         self.interrupt_speaking()
                         self._begin_recording_unlocked(initial_chunks=captured, mode="barge_in")

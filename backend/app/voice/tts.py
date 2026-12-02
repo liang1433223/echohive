@@ -260,6 +260,41 @@ class OfflineTtsEngine:
             self._speak_sapi(text, "sapi:default", speed, volume)
 
     def _speak_sapi(self, text: str, voice_id: str, speed: float, volume: float) -> None:
+        # Use native Windows SAPI5 SpVoice with SVSFlagsAsync + 50ms stop_event polling
+        # so Barge-in / stop() silences speech within ~50ms instead of blocking until sentence end.
+        if sys.platform == "win32":
+            try:
+                import pythoncom
+                import win32com.client
+
+                pythoncom.CoInitialize()
+                try:
+                    speaker = win32com.client.Dispatch("SAPI.SpVoice")
+                    if voice_id.startswith("sapi:") and voice_id != "sapi:default":
+                        raw_id = voice_id[len("sapi:"):]
+                        voices = speaker.GetVoices()
+                        for i in range(voices.Count):
+                            v = voices.Item(i)
+                            if v.Id == raw_id:
+                                speaker.Voice = v
+                                break
+                    # SAPI Rate is -10..10 (0 is default)
+                    sapi_rate = max(-6, min(6, int(round((speed - 1.0) * 8))))
+                    speaker.Rate = sapi_rate
+                    speaker.Volume = max(10, min(100, int(volume * 100)))
+
+                    # SVSFlagsAsync = 1, SVSFPurgeBeforeSpeak = 2
+                    speaker.Speak(text, 1 | 2)
+                    while not speaker.WaitUntilDone(50):
+                        if self._stop_event.is_set():
+                            speaker.Speak("", 1 | 2)  # Instant purge & silence
+                            break
+                    return
+                finally:
+                    pythoncom.CoUninitialize()
+            except Exception as exc:
+                logger.warning("Direct SAPI5 async speak failed, falling back to pyttsx3: %s", exc)
+
         try:
             import pyttsx3
 
