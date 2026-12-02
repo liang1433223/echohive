@@ -186,8 +186,48 @@ async def _on_wake_detected(phrase: str) -> None:
     await hub.broadcast("wake_detected", {"phrase": phrase})
 
 
+START_CALL_PHRASES = ("打电话", "开始通话", "接通电话", "语音通话", "开启通话", "打个电话", "连麦")
+STOP_CALL_PHRASES = ("挂电话", "挂断电话", "挂断", "结束通话", "挂掉电话", "关闭通话", "退出通话")
+
+
 async def _on_voice_transcript(text: str) -> None:
+    clean = text.strip()
     cfg = config_manager.get()
+
+    # Hands-free voice command: Hang up call mode
+    if any(p in clean for p in STOP_CALL_PHRASES):
+        voice_pipeline.stop_call_mode()
+        user_msg = memory_store.add_message("user", clean, source="voice", conversation_id=active_conversation_id)
+        reply = memory_store.add_message(
+            "assistant",
+            "好的，通话已挂断，有事再喊我。",
+            source="voice",
+            conversation_id=active_conversation_id,
+        )
+        await hub.broadcast("chat_message", user_msg.model_dump())
+        await hub.broadcast("chat_message", reply.model_dump())
+        await hub.broadcast("conversations_updated", {})
+        if cfg.tts.auto_speak:
+            await voice_pipeline.speak_async(reply.content)
+        return
+
+    # Hands-free voice command: Start continuous full-duplex call mode
+    if any(p in clean for p in START_CALL_PHRASES):
+        voice_pipeline.start_call_mode()
+        user_msg = memory_store.add_message("user", clean, source="voice", conversation_id=active_conversation_id)
+        reply = memory_store.add_message(
+            "assistant",
+            "实时语音通话已接通！接下来不用再喊唤醒词，直接说就行，我说话时你也可以随时开口打断我。",
+            source="voice",
+            conversation_id=active_conversation_id,
+        )
+        await hub.broadcast("chat_message", user_msg.model_dump())
+        await hub.broadcast("chat_message", reply.model_dump())
+        await hub.broadcast("conversations_updated", {})
+        if cfg.tts.auto_speak:
+            await voice_pipeline.speak_async(reply.content)
+        return
+
     should_speak = cfg.tts.auto_speak
     speech_gen = voice_pipeline.current_speech_generation()
     stream_id = f"stream-{int(time.time() * 1000)}"

@@ -177,6 +177,20 @@ export const VoicePanel: React.FC<Props> = ({
     })
   }
 
+  const updateKeywordParam = async (
+    id: string,
+    field: 'boosting_score' | 'trigger_threshold',
+    value: number
+  ) => {
+    await onSaveConfig({
+      ...config,
+      wake: {
+        ...config.wake,
+        keywords: config.wake.keywords.map((k) => (k.id === id ? { ...k, [field]: value } : k)),
+      },
+    })
+  }
+
   const selectVoice = async (voiceId: string) => {
     await onSaveConfig({
       ...config,
@@ -282,40 +296,79 @@ export const VoicePanel: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1 border-t border-slate-800/80">
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={config.asr.barge_in_enabled ?? true}
-              onChange={(e) =>
-                onSaveConfig({
-                  ...config,
-                  asr: { ...config.asr, barge_in_enabled: e.target.checked },
-                })
-              }
-              className="accent-emerald-500"
-            />
-            允许播报时直接开口打断 (Barge-in)
-          </label>
-          <label className="text-xs text-slate-300 space-y-1">
-            <span>
-              打断触发阈值 ({(config.asr.barge_in_energy_threshold ?? 0.022).toFixed(3)}，越小越灵敏)
-            </span>
-            <input
-              type="range"
-              min={0.01}
-              max={0.08}
-              step={0.002}
-              value={config.asr.barge_in_energy_threshold ?? 0.022}
-              onChange={(e) =>
-                onSaveConfig({
-                  ...config,
-                  asr: { ...config.asr, barge_in_energy_threshold: parseFloat(e.target.value) },
-                })
-              }
-              className="w-full accent-emerald-500"
-            />
-          </label>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800/80">
+          <div className="space-y-2.5">
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.wake.auto_gain_control ?? true}
+                onChange={(e) =>
+                  onSaveConfig({
+                    ...config,
+                    wake: { ...config.wake, auto_gain_control: e.target.checked },
+                  })
+                }
+                className="accent-sky-500"
+              />
+              开启远场自动增益 (AGC，解决离麦太远声音小唤醒不了)
+            </label>
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.asr.barge_in_enabled ?? true}
+                onChange={(e) =>
+                  onSaveConfig({
+                    ...config,
+                    asr: { ...config.asr, barge_in_enabled: e.target.checked },
+                  })
+                }
+                className="accent-emerald-500"
+              />
+              允许播报时直接开口打断 (Barge-in)
+            </label>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-xs text-slate-300 space-y-1">
+              <span>
+                麦克风软件增益 ({(config.wake.mic_gain ?? 1.8).toFixed(1)}x，离得远可调到 2.5x~4.0x)
+              </span>
+              <input
+                type="range"
+                min={0.5}
+                max={5.0}
+                step={0.1}
+                value={config.wake.mic_gain ?? 1.8}
+                onChange={(e) =>
+                  onSaveConfig({
+                    ...config,
+                    wake: { ...config.wake, mic_gain: parseFloat(e.target.value) },
+                  })
+                }
+                className="w-full accent-sky-500"
+              />
+            </label>
+
+            <label className="block text-xs text-slate-300 space-y-1">
+              <span>
+                打断触发阈值 ({(config.asr.barge_in_energy_threshold ?? 0.022).toFixed(3)}，越小越灵敏)
+              </span>
+              <input
+                type="range"
+                min={0.01}
+                max={0.08}
+                step={0.002}
+                value={config.asr.barge_in_energy_threshold ?? 0.022}
+                onChange={(e) =>
+                  onSaveConfig({
+                    ...config,
+                    asr: { ...config.asr, barge_in_energy_threshold: parseFloat(e.target.value) },
+                  })
+                }
+                className="w-full accent-emerald-500"
+              />
+            </label>
+          </div>
         </div>
 
         {micTestResult && (
@@ -394,32 +447,60 @@ export const VoicePanel: React.FC<Props> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {config.wake.keywords.map((kw) => (
             <div
               key={kw.id}
-              className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-surface-950/70 border border-slate-800"
+              className="p-3.5 rounded-xl bg-surface-950/70 border border-slate-800 space-y-2.5"
             >
-              <div className="flex items-center gap-2.5">
-                <input
-                  type="checkbox"
-                  checked={kw.enabled}
-                  onChange={() => toggleKeyword(kw.id)}
-                  className="accent-sky-500"
-                />
-                <div>
-                  <div className="text-sm font-medium text-slate-100">{kw.phrase}</div>
-                  <div className="text-[11px] text-slate-500">
-                    增益 {kw.boosting_score} · 阈值 {kw.trigger_threshold}
-                  </div>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={kw.enabled}
+                    onChange={() => toggleKeyword(kw.id)}
+                    className="accent-sky-500"
+                  />
+                  <div className="text-sm font-semibold text-slate-100">{kw.phrase}</div>
                 </div>
+                <button
+                  onClick={() => removeKeyword(kw.id)}
+                  className="p-1 text-slate-500 hover:text-rose-400"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <button
-                onClick={() => removeKeyword(kw.id)}
-                className="p-1.5 text-slate-500 hover:text-rose-400"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+
+              <div className="grid grid-cols-2 gap-3 pt-1">
+                <label className="text-[11px] text-slate-400 space-y-1">
+                  <span>增益 ({kw.boosting_score.toFixed(2)}，越大越易唤醒)</span>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={3.5}
+                    step={0.1}
+                    value={kw.boosting_score}
+                    onChange={(e) =>
+                      updateKeywordParam(kw.id, 'boosting_score', parseFloat(e.target.value))
+                    }
+                    className="w-full accent-sky-500"
+                  />
+                </label>
+                <label className="text-[11px] text-slate-400 space-y-1">
+                  <span>阈值 ({kw.trigger_threshold.toFixed(2)}，越小越灵敏)</span>
+                  <input
+                    type="range"
+                    min={0.05}
+                    max={0.6}
+                    step={0.02}
+                    value={kw.trigger_threshold}
+                    onChange={(e) =>
+                      updateKeywordParam(kw.id, 'trigger_threshold', parseFloat(e.target.value))
+                    }
+                    className="w-full accent-amber-500"
+                  />
+                </label>
+              </div>
             </div>
           ))}
         </div>

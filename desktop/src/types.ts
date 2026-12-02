@@ -30,6 +30,8 @@ export interface AppConfig {
     engine: string
     cooldown_sec: number
     mic_device_index: number | null
+    mic_gain?: number
+    auto_gain_control?: boolean
     hotkey: string
     keywords: WakeWordEntry[]
   }

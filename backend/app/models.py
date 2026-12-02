@@ -43,6 +43,8 @@ class WakeConfig(BaseModel):
     engine: str = "sherpa_kws"  # sherpa_kws | energy_asr
     cooldown_sec: float = 2.0
     mic_device_index: Optional[int] = None
+    mic_gain: float = 1.8
+    auto_gain_control: bool = True
     hotkey: str = "CommandOrControl+Shift+Space"
     keywords: List[WakeWordEntry] = Field(
         default_factory=lambda: [

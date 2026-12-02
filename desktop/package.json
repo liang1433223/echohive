@@ -1,6 +1,6 @@
 {
   "name": "echohive-desktop",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "灵犀智唤 (EchoHive) - Windows 离线语音唤醒与分层多智能体桌面应用",
   "author": "EchoHive Contributors",
   "main": "dist-electron/main.js",

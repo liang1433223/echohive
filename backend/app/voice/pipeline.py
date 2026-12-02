@@ -515,6 +515,20 @@ class VoicePipeline:
         if self._loop and self._loop.is_running():
             asyncio.run_coroutine_threadsafe(coro, self._loop)
 
+    @staticmethod
+    def _apply_far_field_gain(chunk: np.ndarray, manual_gain: float, agc_enabled: bool) -> np.ndarray:
+        """Apply manual gain and gentle far-field AGC so distant speech triggers wake-word & ASR reliably."""
+        if chunk.size == 0:
+            return chunk
+        boosted = chunk * float(max(0.5, min(5.0, manual_gain)))
+        if agc_enabled:
+            rms = float(np.sqrt(np.mean(boosted * boosted)))
+            # Boost quiet distant speech (above noise floor 0.0025, below normal speech 0.065)
+            if 0.0025 <= rms < 0.065:
+                dynamic_gain = min(4.0, 0.075 / max(rms, 1e-5))
+                boosted = boosted * dynamic_gain
+        return np.clip(boosted, -0.98, 0.98).astype(np.float32)
+
     def _audio_loop(self) -> None:
         last_level_emit = 0.0
         while self._running:
@@ -522,6 +536,9 @@ class VoicePipeline:
                 chunk = self._audio_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
+
+            cfg = self.config_manager.get()
+            chunk = self._apply_far_field_gain(chunk, cfg.wake.mic_gain, cfg.wake.auto_gain_control)
 
             rms = float(np.sqrt(np.mean(chunk * chunk)))
             now = time.monotonic()
@@ -532,8 +549,6 @@ class VoicePipeline:
             if self._test_capture_active:
                 self._test_capture_chunks.append(chunk)
                 continue
-
-            cfg = self.config_manager.get()
 
             if self._state == VoiceState.SPEAKING:
                 # 1) Wake word ALWAYS interrupts speech immediately regardless of volume

@@ -137,7 +137,7 @@ export const App: React.FC = () => {
           <div className="p-2.5 rounded-xl bg-surface-950/80 border border-slate-800 text-[11px] space-y-1.5">
             <div className="flex items-center justify-between gap-1">
               <span className="text-slate-300 font-medium">
-                版本 v{backend.updateInfo?.current_version || '1.4.1'}
+                版本 v{backend.updateInfo?.current_version || '1.4.2'}
               </span>
               <button
                 type="button"
