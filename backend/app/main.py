@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,6 +107,7 @@ async def _on_worker_finished(task: WorkerTask) -> None:
         memory_store.add_memory(content=summary, category="task_summary", tags=[task.adapter], importance=3)
 
     if task.status == WorkerStatus.COMPLETED:
+        voice_pipeline.play_cue("task_done")
         art_hint = f"，共生成/修改 {len(task.artifacts)} 个文件产物（如 {task.artifacts[0].name}），可在「工作产物」中一键打开" if task.artifacts else ""
         notice = f"后台工作智能体（{task.adapter}）已完成任务「{task.title}」{art_hint}。"
     elif task.status == WorkerStatus.FAILED:
@@ -188,14 +190,79 @@ async def _on_wake_detected(phrase: str) -> None:
 
 START_CALL_PHRASES = ("打电话", "开始通话", "接通电话", "语音通话", "开启通话", "打个电话", "连麦")
 STOP_CALL_PHRASES = ("挂电话", "挂断电话", "挂断", "结束通话", "挂掉电话", "关闭通话", "退出通话")
+SILENT_DISMISS_PHRASES = ("闭嘴", "安静", "别说了", "不要说了", "停止播报", "静音", "停一下", "别吵")
+POLITE_DISMISS_PHRASES = (
+    "退下吧",
+    "退下",
+    "先退下",
+    "你退下吧",
+    "你可以退下了",
+    "没事了",
+    "没什么事了",
+    "好了没事了",
+    "不用听了",
+    "别听了",
+    "不要听了",
+    "先休息吧",
+    "休息吧",
+    "你休息吧",
+    "待机吧",
+    "去待机",
+    "休眠吧",
+    "进入休眠",
+    "拜拜",
+    "再见",
+    "先这样吧",
+    "好了可以了",
+)
+
+
+def _match_short_voice_command(text: str, phrases: tuple[str, ...], max_len: int = 14) -> bool:
+    norm = re.sub(r"[，。！？、,.!?\s~～]+", "", text.strip())
+    if not norm or len(norm) > max_len:
+        return False
+    return any(p in norm for p in phrases)
 
 
 async def _on_voice_transcript(text: str) -> None:
     clean = text.strip()
     cfg = config_manager.get()
 
-    # Hands-free voice command: Hang up call mode
-    if any(p in clean for p in STOP_CALL_PHRASES):
+    # 1) Silent dismiss ("闭嘴 / 安静 / 别说了"): immediately go quiet & return strictly to standby
+    if _match_short_voice_command(clean, SILENT_DISMISS_PHRASES):
+        voice_pipeline.dismiss_to_standby(play_sound=True)
+        user_msg = memory_store.add_message("user", clean, source="voice", conversation_id=active_conversation_id)
+        reply = memory_store.add_message(
+            "assistant",
+            "（已静音退回待机，有事再喊唤醒词）",
+            source="voice",
+            conversation_id=active_conversation_id,
+        )
+        await hub.broadcast("chat_message", user_msg.model_dump())
+        await hub.broadcast("chat_message", reply.model_dump())
+        await hub.broadcast("conversations_updated", {})
+        return
+
+    # 2) Polite assistant dismiss ("退下吧 / 没事了 / 别听了 / 休息吧 / 再见"):
+    #    exit listening & call mode immediately, give a brief polite goodbye, and return strictly to standby.
+    if _match_short_voice_command(clean, POLITE_DISMISS_PHRASES):
+        voice_pipeline.dismiss_to_standby(play_sound=True)
+        user_msg = memory_store.add_message("user", clean, source="voice", conversation_id=active_conversation_id)
+        reply = memory_store.add_message(
+            "assistant",
+            "好的，我先退下了，有事再叫我。",
+            source="voice",
+            conversation_id=active_conversation_id,
+        )
+        await hub.broadcast("chat_message", user_msg.model_dump())
+        await hub.broadcast("chat_message", reply.model_dump())
+        await hub.broadcast("conversations_updated", {})
+        if cfg.tts.auto_speak:
+            await voice_pipeline.speak_async(reply.content)
+        return
+
+    # 3) Hands-free voice command: Hang up call mode
+    if _match_short_voice_command(clean, STOP_CALL_PHRASES, max_len=16):
         voice_pipeline.stop_call_mode()
         user_msg = memory_store.add_message("user", clean, source="voice", conversation_id=active_conversation_id)
         reply = memory_store.add_message(
@@ -211,13 +278,13 @@ async def _on_voice_transcript(text: str) -> None:
             await voice_pipeline.speak_async(reply.content)
         return
 
-    # Hands-free voice command: Start continuous full-duplex call mode
-    if any(p in clean for p in START_CALL_PHRASES):
+    # 4) Hands-free voice command: Start continuous full-duplex call mode
+    if _match_short_voice_command(clean, START_CALL_PHRASES, max_len=16):
         voice_pipeline.start_call_mode()
         user_msg = memory_store.add_message("user", clean, source="voice", conversation_id=active_conversation_id)
         reply = memory_store.add_message(
             "assistant",
-            "实时语音通话已接通！接下来不用再喊唤醒词，直接说就行，我说话时你也可以随时开口打断我。",
+            "实时语音通话已接通！接下来不用再喊唤醒词，直接说就行，说完喊退下吧或挂电话。",
             source="voice",
             conversation_id=active_conversation_id,
         )
@@ -927,6 +994,11 @@ async def voice_call_start():
 @app.post("/api/voice/call/stop")
 async def voice_call_stop():
     return voice_pipeline.stop_call_mode()
+
+
+@app.post("/api/voice/dismiss")
+async def voice_dismiss():
+    return voice_pipeline.dismiss_to_standby(play_sound=True)
 
 
 @app.post("/api/voice/interrupt")

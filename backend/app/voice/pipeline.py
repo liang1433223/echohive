@@ -13,6 +13,7 @@ from ..config import ConfigManager
 from ..models import VoiceState
 from ..models_manager import ModelManager
 from .asr import OfflineAsrEngine
+from .chimes import play_chime_async
 from .tts import OfflineTtsEngine
 from .wakeword import WakeWordEngine
 
@@ -67,6 +68,7 @@ class VoicePipeline:
         self._call_mode: bool = False
         self._barge_in_frames: List[np.ndarray] = []
         self._speak_start_ts: float = 0.0
+        self._ignore_mic_until: float = 0.0
         self._speech_gen: int = 0
         self._tts_queue: Optional["asyncio.Queue[Tuple[int, Optional[str], Optional[str], Optional[float]]]"] = None
         self._tts_consumer_task: Optional[asyncio.Task] = None
@@ -139,22 +141,50 @@ class VoicePipeline:
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
 
+    def play_cue(self, kind: str) -> None:
+        """Play a gentle offline assistant cue chime if enabled in config."""
+        cfg = self.config_manager.get()
+        if not getattr(cfg.tts, "sound_effects_enabled", True):
+            return
+        vol = max(0.08, min(0.45, float(cfg.tts.volume) * 0.32))
+        play_chime_async(kind, enabled=True, volume=vol)
+
     def start_call_mode(self) -> Dict[str, Any]:
         """Enter continuous full-duplex call mode (auto-listen after speaking + barge-in interruption)."""
         self._call_mode = True
         self.interrupt_speaking()
+        self.play_cue("call_start")
+        self._ignore_mic_until = time.monotonic() + 0.28
         self._begin_recording_unlocked(initial_chunks=[], mode="call_mode")
         return self.status_snapshot()
 
     def stop_call_mode(self) -> Dict[str, Any]:
         """Hang up call mode and return to wake-word standby."""
+        was_in_call = self._call_mode
         self._call_mode = False
         self.interrupt_speaking()
         self._recording_chunks = []
         self._barge_in_frames = []
+        self._manual_recording = False
+        if was_in_call:
+            self.play_cue("call_end")
         cfg = self.config_manager.get()
         next_state = VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE
         self._set_state(next_state, {"call_mode": False})
+        return self.status_snapshot()
+
+    def dismiss_to_standby(self, play_sound: bool = True) -> Dict[str, Any]:
+        """Immediately stop listening/speaking/calling and return strictly to wake-word standby."""
+        self._call_mode = False
+        self._manual_recording = False
+        self.interrupt_speaking()
+        self._recording_chunks = []
+        self._barge_in_frames = []
+        if play_sound:
+            self.play_cue("dismiss")
+        cfg = self.config_manager.get()
+        next_state = VoiceState.LISTENING_WAKE if (cfg.wake.enabled and self.wake_engine.is_ready) else VoiceState.IDLE
+        self._set_state(next_state, {"call_mode": False, "dismissed": True})
         return self.status_snapshot()
 
     def interrupt_speaking(self) -> int:
@@ -357,15 +387,18 @@ class VoicePipeline:
 
     def trigger_wake(self, phrase: str = "手动唤醒") -> None:
         """Manually trigger wake state (e.g. from global hotkey or floating orb click)."""
-        self.tts_engine.stop()
+        self.interrupt_speaking()
+        self.play_cue("wake")
         self._manual_recording = False
         self._recording_chunks = []
-        self._record_start_ts = time.monotonic()
-        self._last_speech_ts = self._record_start_ts
+        now = time.monotonic()
+        self._ignore_mic_until = now + 0.25
+        self._record_start_ts = now
+        self._last_speech_ts = now
         self._has_speech = False
-        self._set_state(VoiceState.WAKE_DETECTED, {"phrase": phrase})
+        self._set_state(VoiceState.WAKE_DETECTED, {"phrase": phrase, "call_mode": self._call_mode})
         self._schedule(self.on_wake_detected(phrase))
-        self._set_state(VoiceState.RECORDING)
+        self._set_state(VoiceState.RECORDING, {"mode": "wake", "call_mode": self._call_mode})
 
     def start_push_to_talk(self) -> None:
         self.tts_engine.stop()
@@ -570,6 +603,8 @@ class VoicePipeline:
                     if matched_while_speaking:
                         logger.info("Wake word '%s' interrupted speaking!", matched_while_speaking)
                         self.interrupt_speaking()
+                        self.play_cue("wake")
+                        self._ignore_mic_until = now + 0.25
                         self._begin_recording_unlocked(initial_chunks=[], mode="wake_barge_in")
                         self._schedule(self.on_wake_detected(matched_while_speaking))
                         continue
@@ -604,6 +639,9 @@ class VoicePipeline:
                 continue
 
             if self._state == VoiceState.RECORDING:
+                # Skip brief acoustic window right after wake/call chime so the chime isn't recorded
+                if now < self._ignore_mic_until:
+                    continue
                 self._recording_chunks.append(agc_chunk)
                 if rms >= cfg.asr.vad_energy_threshold:
                     self._has_speech = True
@@ -634,6 +672,7 @@ class VoicePipeline:
             return
 
         audio = np.concatenate(chunks, axis=0)
+        self.play_cue("listen_end")
         self._set_state(VoiceState.TRANSCRIBING, {"call_mode": self._call_mode})
         text = self.asr_engine.transcribe(audio, self.SAMPLE_RATE)
         if text:

@@ -33,14 +33,25 @@ export const App: React.FC = () => {
   const backend = useBackend()
 
   if (isOrbRoute) {
+    const runningTasks = backend.tasks.filter(
+      (t) => t.status === 'running' || t.status === 'queued' || t.status === 'waiting_approval'
+    )
     return (
       <FloatingOrb
         state={backend.voiceStatus.state}
+        callMode={Boolean(backend.voiceStatus.call_mode)}
         audioLevel={backend.audioLevel}
         activeWorkers={backend.activeWorkerCount}
+        runningTasks={runningTasks}
         lastWakePhrase={backend.lastWakePhrase}
+        lastTranscript={backend.lastTranscript}
+        liveReply={backend.streamingReply || backend.lastAssistantCaption}
+        captionTimestamp={backend.captionTimestamp}
         onWake={() => {
           backend.triggerWake()
+        }}
+        onDismiss={() => {
+          backend.dismissVoice()
         }}
         onOpenMain={() => {
           window.echohive?.openMain()

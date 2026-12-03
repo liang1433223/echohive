@@ -24,6 +24,55 @@ let tray: Tray | null = null
 let backendProc: ChildProcess | null = null
 let isQuitting = false
 
+interface DesktopPrefs {
+  autoLaunch: boolean
+  startMinimized: boolean
+}
+
+function getPrefsPath(): string {
+  return path.join(app.getPath('userData'), 'desktop-prefs.json')
+}
+
+function loadDesktopPrefs(): DesktopPrefs {
+  try {
+    const p = getPrefsPath()
+    if (fs.existsSync(p)) {
+      const raw = JSON.parse(fs.readFileSync(p, 'utf-8'))
+      return {
+        autoLaunch: Boolean(raw.autoLaunch),
+        startMinimized: Boolean(raw.startMinimized),
+      }
+    }
+  } catch {
+    // ignore corrupt prefs
+  }
+  return { autoLaunch: false, startMinimized: false }
+}
+
+function saveDesktopPrefs(prefs: DesktopPrefs): void {
+  try {
+    const p = getPrefsPath()
+    fs.mkdirSync(path.dirname(p), { recursive: true })
+    fs.writeFileSync(p, JSON.stringify(prefs, null, 2), 'utf-8')
+  } catch {
+    // ignore write error
+  }
+}
+
+function applyStartupSettings(prefs: DesktopPrefs): void {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: prefs.autoLaunch,
+      openAsHidden: prefs.startMinimized,
+      args: prefs.startMinimized ? ['--hidden'] : [],
+    })
+  } catch {
+    // Some dev environments restrict login item settings
+  }
+}
+
+let desktopPrefs: DesktopPrefs = { autoLaunch: false, startMinimized: false }
+
 function getAppRoot(): string {
   return path.resolve(__dirname, '..', '..')
 }
@@ -120,6 +169,12 @@ function triggerBackendWake(): void {
   req.end()
 }
 
+function triggerBackendDismiss(): void {
+  const req = http.request(`${BACKEND_URL}/api/voice/dismiss`, { method: 'POST' })
+  req.on('error', () => {})
+  req.end()
+}
+
 function loadRoute(win: BrowserWindow, hash: string) {
   if (isDev && process.env.VITE_DEV_SERVER_URL) {
     win.loadURL(`${process.env.VITE_DEV_SERVER_URL}${hash}`)
@@ -129,7 +184,7 @@ function loadRoute(win: BrowserWindow, hash: string) {
   }
 }
 
-function createMainWindow() {
+function createMainWindow(startHidden = false) {
   const appIcon = loadAppIcon()
   mainWindow = new BrowserWindow({
     width: 1240,
@@ -140,7 +195,7 @@ function createMainWindow() {
     icon: appIcon.isEmpty() ? undefined : appIcon,
     backgroundColor: '#0b0e14',
     skipTaskbar: false,
-    show: true,
+    show: !startHidden,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -164,10 +219,10 @@ function createMainWindow() {
 function createOrbWindow() {
   const { width, height } = screen.getPrimaryDisplay().workAreaSize
   orbWindow = new BrowserWindow({
-    width: 156,
-    height: 156,
-    x: width - 180,
-    y: height - 190,
+    width: 344,
+    height: 236,
+    x: Math.max(0, width - 360),
+    y: Math.max(0, height - 252),
     frame: false,
     transparent: true,
     resizable: false,
@@ -181,6 +236,9 @@ function createOrbWindow() {
     },
   })
 
+  // Click-through on transparent canvas; renderer toggles false on hover over orb/bubbles
+  orbWindow.setIgnoreMouseEvents(true, { forward: true })
+
   if (process.platform === 'darwin') {
     orbWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   }
@@ -188,9 +246,8 @@ function createOrbWindow() {
   loadRoute(orbWindow, '#orb')
 }
 
-function createTray() {
-  tray = new Tray(createTrayIcon())
-  tray.setToolTip('灵犀智唤 EchoHive — 正在后台运行（双击打开主控台）')
+function rebuildTrayMenu() {
+  if (!tray) return
   const showMain = () => {
     if (!mainWindow) return
     if (mainWindow.isMinimized()) mainWindow.restore()
@@ -203,9 +260,9 @@ function createTray() {
       click: showMain,
     },
     {
-      label: '最小化到任务栏',
+      label: '隐藏主窗口到托盘',
       click: () => {
-        mainWindow?.minimize()
+        mainWindow?.hide()
       },
     },
     {
@@ -215,9 +272,37 @@ function createTray() {
         else orbWindow?.show()
       },
     },
+    { type: 'separator' },
     {
       label: '立即语音唤醒 (Ctrl+Shift+Space)',
       click: () => triggerBackendWake(),
+    },
+    {
+      label: '退下休眠（回到待机）',
+      click: () => triggerBackendDismiss(),
+    },
+    { type: 'separator' },
+    {
+      label: '开机自动启动',
+      type: 'checkbox',
+      checked: desktopPrefs.autoLaunch,
+      click: (item) => {
+        desktopPrefs = { ...desktopPrefs, autoLaunch: item.checked }
+        saveDesktopPrefs(desktopPrefs)
+        applyStartupSettings(desktopPrefs)
+        rebuildTrayMenu()
+      },
+    },
+    {
+      label: '启动时静默驻留托盘',
+      type: 'checkbox',
+      checked: desktopPrefs.startMinimized,
+      click: (item) => {
+        desktopPrefs = { ...desktopPrefs, startMinimized: item.checked }
+        saveDesktopPrefs(desktopPrefs)
+        applyStartupSettings(desktopPrefs)
+        rebuildTrayMenu()
+      },
     },
     { type: 'separator' },
     {
@@ -229,11 +314,26 @@ function createTray() {
     },
   ])
   tray.setContextMenu(menu)
+}
+
+function createTray() {
+  tray = new Tray(createTrayIcon())
+  tray.setToolTip('灵犀智唤 EchoHive — 正在后台运行（单击打开主控台）')
+  const showMain = () => {
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  }
+  rebuildTrayMenu()
   tray.on('click', showMain)
   tray.on('double-click', showMain)
 }
 
 app.whenReady().then(async () => {
+  desktopPrefs = loadDesktopPrefs()
+  const startHidden = process.argv.includes('--hidden') || desktopPrefs.startMinimized
+
   if (process.platform === 'darwin') {
     try {
       await systemPreferences.askForMediaAccess('microphone')
@@ -242,7 +342,7 @@ app.whenReady().then(async () => {
     }
   }
   await ensureBackendRunning()
-  createMainWindow()
+  createMainWindow(startHidden)
   createOrbWindow()
   createTray()
 
@@ -264,6 +364,29 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('echohive:get-backend-url', () => BACKEND_URL)
+
+  ipcMain.on('echohive:orb-mouse-ignore', (_event, ignore: boolean) => {
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      orbWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true })
+    }
+  })
+
+  ipcMain.handle('echohive:get-startup-settings', () => ({
+    ...desktopPrefs,
+    isPackaged: app.isPackaged,
+  }))
+
+  ipcMain.handle('echohive:set-startup-settings', (_event, patch: Partial<DesktopPrefs>) => {
+    desktopPrefs = {
+      autoLaunch: patch.autoLaunch !== undefined ? Boolean(patch.autoLaunch) : desktopPrefs.autoLaunch,
+      startMinimized:
+        patch.startMinimized !== undefined ? Boolean(patch.startMinimized) : desktopPrefs.startMinimized,
+    }
+    saveDesktopPrefs(desktopPrefs)
+    applyStartupSettings(desktopPrefs)
+    rebuildTrayMenu()
+    return { ...desktopPrefs, isPackaged: app.isPackaged }
+  })
 })
 
 app.on('activate', () => {

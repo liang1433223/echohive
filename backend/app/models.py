@@ -71,6 +71,7 @@ class TtsConfig(BaseModel):
     speed: float = 1.0
     volume: float = 0.9
     auto_speak: bool = True
+    sound_effects_enabled: bool = True
 
 
 class OrchestratorConfig(BaseModel):

@@ -398,3 +398,27 @@ def test_standby_far_field_gain_separation():
     # pre_agc stays at original level (won't falsely trigger VAD/barge-in), while agc boosts for KWS/ASR
     assert pre_rms < 0.015
     assert agc_rms > pre_rms * 2.0
+
+
+def test_offline_chimes_and_dismiss_commands():
+    from app.voice.chimes import build_chime_waveform
+    from app.main import (
+        POLITE_DISMISS_PHRASES,
+        SILENT_DISMISS_PHRASES,
+        _match_short_voice_command,
+    )
+
+    for kind in ("wake", "listen_end", "call_start", "call_end", "dismiss", "task_done"):
+        wave = build_chime_waveform(kind, volume=0.3)
+        assert wave.size > 1000
+        assert float(abs(wave).max()) <= 0.96
+
+    # Short dismiss phrases must trigger cleanly
+    assert _match_short_voice_command("退下吧", POLITE_DISMISS_PHRASES)
+    assert _match_short_voice_command("好了，没事了。", POLITE_DISMISS_PHRASES)
+    assert _match_short_voice_command("闭嘴！", SILENT_DISMISS_PHRASES)
+    assert _match_short_voice_command("先休息吧", POLITE_DISMISS_PHRASES)
+    # Long task requests mentioning "休息" must NOT falsely trigger dismiss
+    assert not _match_short_voice_command(
+        "帮我在桌面写一个番茄钟和休息倒计时网页应用", POLITE_DISMISS_PHRASES
+    )

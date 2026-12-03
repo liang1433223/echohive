@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, Loader2, PlugZap, Plus, RefreshCw, Save, Settings, Sparkles, Trash2, XCircle } from 'lucide-react'
-import { AppConfig, McpServerStatus } from '../types'
+import { CheckCircle2, Loader2, Monitor, PlugZap, Plus, RefreshCw, Save, Settings, Sparkles, Trash2, XCircle } from 'lucide-react'
+import { AppConfig, McpServerStatus, StartupSettings } from '../types'
 
 interface TestResult {
   ok: boolean
@@ -205,9 +205,32 @@ export const SettingsPanel: React.FC<Props> = ({
     }
   }
 
+  const [startupPrefs, setStartupPrefs] = useState<StartupSettings>({
+    autoLaunch: false,
+    startMinimized: false,
+  })
+  const [startupSaved, setStartupSaved] = useState(false)
+
   useEffect(() => {
     setDraft(config)
   }, [config])
+
+  useEffect(() => {
+    window.echohive?.getStartupSettings?.().then((res) => {
+      if (res) setStartupPrefs(res)
+    }).catch(() => {})
+  }, [])
+
+  const updateStartupPref = async (patch: Partial<StartupSettings>) => {
+    const optimistic = { ...startupPrefs, ...patch }
+    setStartupPrefs(optimistic)
+    if (window.echohive?.setStartupSettings) {
+      const updated = await window.echohive.setStartupSettings(patch)
+      setStartupPrefs(updated)
+      setStartupSaved(true)
+      setTimeout(() => setStartupSaved(false), 1800)
+    }
+  }
 
   const handleTestOrchestrator = async () => {
     setTestingOrch(true)
@@ -780,6 +803,40 @@ export const SettingsPanel: React.FC<Props> = ({
             ))}
           </div>
         )}
+      </section>
+
+      {/* Desktop Auto-Launch & Silent Tray Residency */}
+      <section className="rounded-2xl bg-surface-900/70 border border-slate-800 p-5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold text-emerald-300 uppercase tracking-wider flex items-center gap-1.5">
+            <Monitor className="w-3.5 h-3.5" />
+            桌面驻留与开机自启动
+          </h3>
+          {startupSaved && <span className="text-[11px] text-emerald-400">已即时生效</span>}
+        </div>
+        <p className="text-[11px] text-slate-400">
+          开启后，灵犀智唤可像系统语音助手一样随开机自动启动并静默驻留托盘，仅在桌面保留悬浮球，随叫随到。
+        </p>
+        <div className="space-y-2.5 pt-1">
+          <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={startupPrefs.autoLaunch}
+              onChange={(e) => updateStartupPref({ autoLaunch: e.target.checked })}
+              className="accent-emerald-500"
+            />
+            开机自动启动灵犀智唤（支持 Windows 与 macOS 登录项）
+          </label>
+          <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={startupPrefs.startMinimized}
+              onChange={(e) => updateStartupPref({ startMinimized: e.target.checked })}
+              className="accent-emerald-500"
+            />
+            启动时静默驻留系统托盘（不弹出主窗口，仅显示桌面悬浮唤醒球）
+          </label>
+        </div>
       </section>
     </div>
   )

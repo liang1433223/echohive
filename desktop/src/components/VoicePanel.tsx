@@ -324,7 +324,21 @@ export const VoicePanel: React.FC<Props> = ({
                 }
                 className="accent-emerald-500"
               />
-              允许播报时直接开口打断 (Barge-in)
+              通话模式允许开口打断 (Barge-in)
+            </label>
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.tts.sound_effects_enabled ?? true}
+                onChange={(e) =>
+                  onSaveConfig({
+                    ...config,
+                    tts: { ...config.tts, sound_effects_enabled: e.target.checked },
+                  })
+                }
+                className="accent-violet-500"
+              />
+              开启离线提示音效（唤醒“叮咚”、结束收音、退下、任务完成）
             </label>
           </div>
 

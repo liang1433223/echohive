@@ -50,6 +50,7 @@ export interface AppConfig {
     speed: number
     volume: number
     auto_speak: boolean
+    sound_effects_enabled?: boolean
   }
   orchestrator: {
     provider: string
@@ -304,12 +305,21 @@ export interface VoiceStatusSnapshot {
   call_mode?: boolean
 }
 
+export interface StartupSettings {
+  autoLaunch: boolean
+  startMinimized: boolean
+  isPackaged?: boolean
+}
+
 declare global {
   interface Window {
     echohive?: {
       openMain: () => Promise<void>
       toggleOrb: () => Promise<boolean>
       getBackendUrl: () => Promise<string>
+      setOrbMouseIgnore?: (ignore: boolean) => void
+      getStartupSettings?: () => Promise<StartupSettings>
+      setStartupSettings?: (patch: Partial<StartupSettings>) => Promise<StartupSettings>
     }
   }
 }

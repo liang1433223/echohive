@@ -60,6 +60,9 @@ export function useBackend() {
   })
   const [audioLevel, setAudioLevel] = useState(0)
   const [lastWakePhrase, setLastWakePhrase] = useState('')
+  const [lastTranscript, setLastTranscript] = useState('')
+  const [lastAssistantCaption, setLastAssistantCaption] = useState('')
+  const [captionTimestamp, setCaptionTimestamp] = useState(0)
   const [sendingChat, setSendingChat] = useState(false)
   const [streamingReply, setStreamingReply] = useState('')
 
@@ -161,9 +164,18 @@ export function useBackend() {
               state: p.state as VoiceState,
               call_mode: typeof p.call_mode === 'boolean' ? p.call_mode : prev.call_mode,
             }))
+            if (typeof p.transcript === 'string' && p.transcript.trim()) {
+              setLastTranscript(p.transcript.trim())
+              setCaptionTimestamp(Date.now())
+            }
+            if (typeof p.text === 'string' && p.text.trim()) {
+              setLastAssistantCaption(p.text.trim())
+              setCaptionTimestamp(Date.now())
+            }
           } else if (evt.type === 'chat_stream_delta') {
             if (!p.conversation_id || p.conversation_id === activeConvRef.current) {
               setStreamingReply((prev) => prev + String(p.delta || ''))
+              setCaptionTimestamp(Date.now())
             }
           } else if (evt.type === 'chat_stream_done') {
             setStreamingReply('')
@@ -174,10 +186,18 @@ export function useBackend() {
             setAudioLevel(Number(p.level || 0))
           } else if (evt.type === 'wake_detected') {
             setLastWakePhrase(String(p.phrase || ''))
+            setCaptionTimestamp(Date.now())
           } else if (evt.type === 'chat_message') {
             const msg = p as unknown as ChatMessage
             if (!msg.conversation_id || msg.conversation_id === activeConvRef.current) {
               setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
+            }
+            if (msg.role === 'user' && msg.content) {
+              setLastTranscript(msg.content)
+              setCaptionTimestamp(Date.now())
+            } else if (msg.role === 'assistant' && msg.content) {
+              setLastAssistantCaption(msg.content)
+              setCaptionTimestamp(Date.now())
             }
           } else if (evt.type === 'conversations_updated') {
             apiFetch<{ active_id: string; items: ConversationSession[] }>('/api/conversations')
@@ -409,6 +429,11 @@ export function useBackend() {
   }, [apiFetch])
   const stopCallMode = useCallback(async () => {
     const vst = await apiFetch<VoiceStatusSnapshot>('/api/voice/call/stop', { method: 'POST' })
+    setVoiceStatus(vst)
+    return vst
+  }, [apiFetch])
+  const dismissVoice = useCallback(async () => {
+    const vst = await apiFetch<VoiceStatusSnapshot>('/api/voice/dismiss', { method: 'POST' })
     setVoiceStatus(vst)
     return vst
   }, [apiFetch])
@@ -696,6 +721,9 @@ export function useBackend() {
     voiceStatus,
     audioLevel,
     lastWakePhrase,
+    lastTranscript,
+    lastAssistantCaption,
+    captionTimestamp,
     sendingChat,
     streamingReply,
     activeWorkerCount,
@@ -720,6 +748,7 @@ export function useBackend() {
     stopSpeaking,
     startCallMode,
     stopCallMode,
+    dismissVoice,
     testMic,
     playbackMicTest,
     downloadModel,
